@@ -27,6 +27,7 @@ from gsuite_mcp import (
 )
 from gsuite_mcp.retry import TRANSIENT_CODES
 from gsuite_mcp.api_key_middleware import APIKeyMiddleware
+from gsuite_mcp import oauth_server
 
 mcp = FastMCP("gsuite-mcp")
 
@@ -1753,6 +1754,31 @@ async def warmup(request: Request) -> Response:
     return JSONResponse({"status": "warm"})
 
 
+def build_app(api_key: str, oauth: Optional["oauth_server.OAuthConfig"] = None):
+    """Build the HTTP app: legacy-key door at /mcp, OAuth door at /mcp-oauth.
+
+    The OAuth door serves the same MCP endpoint as /mcp; only how the caller
+    proves who they are differs (see APIKeyMiddleware and oauth_server).
+    """
+    from starlette.routing import Route
+
+    app = mcp.http_app(stateless_http=True)
+    if oauth is not None:
+        mcp_route = next(
+            r for r in app.router.routes if getattr(r, "path", None) == "/mcp"
+        )
+        app.router.routes.append(
+            Route(
+                oauth_server.MCP_PATH,
+                endpoint=mcp_route.endpoint,
+                methods=list(mcp_route.methods or ["POST", "DELETE"]),
+            )
+        )
+        app.router.routes.extend(oauth_server.build_oauth_routes(oauth))
+    app.add_middleware(APIKeyMiddleware, api_key=api_key, oauth=oauth)
+    return app
+
+
 def main() -> None:
     logging.basicConfig(
         level=logging.INFO,
@@ -1772,10 +1798,15 @@ def main() -> None:
         )
         sys.exit(1)
 
+    try:
+        oauth = oauth_server.OAuthConfig.from_env()
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(1)
+
     import uvicorn
 
-    app = mcp.http_app(stateless_http=True)
-    app.add_middleware(APIKeyMiddleware, api_key=api_key)
+    app = build_app(api_key=api_key, oauth=oauth)
     port = int(os.environ.get("PORT", "8080"))
     uvicorn.run(app, host="0.0.0.0", port=port)
 

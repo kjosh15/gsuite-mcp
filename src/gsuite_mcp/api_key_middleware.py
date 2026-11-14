@@ -28,11 +28,25 @@ class APIKeyMiddleware(BaseHTTPMiddleware):
         "/.well-known/openid-configuration",
     )
 
-    def __init__(self, app, api_key: str) -> None:
+    def __init__(self, app, api_key: str, oauth=None) -> None:
         super().__init__(app)
         self._api_key = api_key
+        # Optional OAuthConfig. When set, the OAuth door (/mcp-oauth and its
+        # public sign-in endpoints) is handled here and never accepts the key.
+        self._oauth = oauth
 
     async def dispatch(self, request: Request, call_next) -> Response:
+        if self._oauth is not None:
+            from gsuite_mcp import oauth_server
+
+            path = request.url.path
+            if path in oauth_server.PUBLIC_PATHS:
+                return await call_next(request)
+            if path == oauth_server.MCP_PATH or path.startswith(
+                oauth_server.MCP_PATH + "/"
+            ):
+                return await self._dispatch_oauth(request, call_next)
+
         # Answer OAuth discovery probes with 404 before the auth check —
         # they must never require a credential (see class comment).
         if request.url.path.startswith(self._OAUTH_DISCOVERY_PREFIXES):
@@ -46,4 +60,32 @@ class APIKeyMiddleware(BaseHTTPMiddleware):
             provided = request.query_params.get("key", "")
         if not provided or not hmac.compare_digest(provided, self._api_key):
             return JSONResponse({"error": "unauthorized"}, status_code=401)
+        return await call_next(request)
+
+    async def _dispatch_oauth(self, request: Request, call_next) -> Response:
+        from gsuite_mcp import oauth_server
+
+        auth_header = request.headers.get("authorization", "")
+        if not auth_header.startswith("Bearer "):
+            return JSONResponse(
+                {"error": "unauthorized"},
+                status_code=401,
+                headers={
+                    "WWW-Authenticate": oauth_server.bearer_challenge(self._oauth)
+                },
+            )
+        try:
+            oauth_server.verify_access_token(
+                self._oauth, auth_header[len("Bearer ") :]
+            )
+        except oauth_server.InvalidToken:
+            return JSONResponse(
+                {"error": "invalid_token"},
+                status_code=401,
+                headers={
+                    "WWW-Authenticate": oauth_server.bearer_challenge(
+                        self._oauth, error="invalid_token"
+                    )
+                },
+            )
         return await call_next(request)

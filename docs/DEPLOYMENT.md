@@ -126,6 +126,34 @@ curl -s -o /dev/null -w "%{http_code}\n" "$BASE/mcp"                            
 
 If claude.ai ever drops the connector *again* with the same "sign-in service" popup after this, the likely cause is claude.ai making OAuth **mandatory** for custom connectors — a larger change (server would need to actually speak OAuth, or migrate to the official connector flow), not a regression of this fix.
 
+## OAuth connector (`/mcp-oauth`)
+
+Added 2026-11 to stop the API key travelling in the URL (`?key=` lands in Cloud
+Run request logs). The server is its own OAuth 2.1 authorization server for one
+pre-registered confidential client (Claude) and uses Google sign-in only to
+learn who is signing in. Only `josh@josh.is` (verified email) gets a code; every
+token is also checked for that subject on every request. Codes, tokens and the
+Google round-trip state are HS256 JWTs — no storage, any instance verifies any
+token.
+
+| Path | Purpose |
+|---|---|
+| `/mcp-oauth` | MCP endpoint, `Authorization: Bearer <access token>` only |
+| `/.well-known/oauth-protected-resource/mcp-oauth` | RFC 9728 metadata |
+| `/.well-known/oauth-authorization-server/oauth` | RFC 8414 metadata (issuer `…/oauth`) |
+| `/oauth/authorize` | client + exact redirect (`https://claude.ai/api/mcp/auth_callback`) + S256 PKCE, then Google |
+| `/oauth/google/callback` | Google ID token → email check → 60s code |
+| `/oauth/token` | code / refresh grant; client secret required |
+
+Lifetimes: access 1h, refresh 30 days (re-issued on every refresh).
+**Kill switch:** add a new version to `gsuite-mcp-oauth-signing-key` and redeploy —
+every connector is signed out and must reconnect.
+
+Secrets (`roles/secretmanager.secretAccessor` for the runtime SA on each):
+`gsuite-mcp-google-web-client-secret`, `gsuite-mcp-oauth-signing-key`,
+`gsuite-mcp-claude-client-secret`. Plain env: `OAUTH_PUBLIC_BASE_URL`,
+`OAUTH_GOOGLE_CLIENT_ID`, `OAUTH_CLAUDE_CLIENT_ID`.
+
 ## Secret Manager secrets
 
 All four are in project `gdrive-mcp-492818` with automatic replication. The runtime SA has `roles/secretmanager.secretAccessor` on each.
