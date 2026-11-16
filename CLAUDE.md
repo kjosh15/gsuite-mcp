@@ -1,5 +1,13 @@
 # CLAUDE.md
 
+## Current work (read first)
+
+Two planned pieces of work, in this order:
+1. `docs/plans/2026-11-16-oauth-migration-phase2.md`: finish the OAuth migration. It is paused at phase 1. Ask the owner for a yes before every deploy, rotation or deletion.
+2. `docs/plans/2026-11-16-gmail-rules-enforcement.md`: enforce the owner's email rules in code. Build it on its own branch and deploy it after item 1 is finished.
+
+Account-specific IDs (routines, connectors, revisions, folder) are in Claude Code project memory, not in this public repo.
+
 ## Commands
 
 ```bash
