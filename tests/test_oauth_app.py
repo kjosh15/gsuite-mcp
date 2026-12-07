@@ -14,7 +14,7 @@ from starlette.testclient import TestClient
 from tests.test_oauth_server import BASE, _cfg
 
 # Also update the smoke-test count in scripts/deploy.sh when this changes.
-EXPECTED_TOOL_COUNT = 30
+EXPECTED_TOOL_COUNT = 31
 
 API_KEY = "legacy-key-123"
 MCP_HEADERS = {

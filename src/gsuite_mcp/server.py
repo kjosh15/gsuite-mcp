@@ -23,6 +23,7 @@ from gsuite_mcp import (
     gmail_ops,
     sheets_ops,
     text_ops,
+    transcripts_ops,
     upload_session,
 )
 from gsuite_mcp.retry import TRANSIENT_CODES
@@ -1646,6 +1647,53 @@ async def correspondence_status(
     return await gmail_ops.correspondence_status(
         gmail_service=auth.get_gmail_service(),
         addresses=addresses,
+        cursor=cursor,
+    )
+
+
+@mcp.tool()
+async def find_transcript(
+    date: Optional[str] = None,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+    keyword: Optional[str] = None,
+    max_results: int = 20,
+    cursor: Optional[str] = None,
+) -> dict[str, Any]:
+    """Find meeting transcripts by meeting date and/or keyword. Metadata only.
+
+    Use this instead of a Drive search when looking for a meeting transcript.
+    Guarantees a plain Drive search does not give:
+    - Searches the whole transcripts folder tree, including subfolders and
+      the shared drive it lives in.
+    - Dates come from the filename prefix (YYYY-MM-DD_HHMM_...), the meeting
+      date, not modifiedTime, which changes when a file is edited later.
+    - Matches the keyword in file content as well as the name, because
+      transcripts are often titled by topic rather than by person.
+    - Includes Markdown, plain text and native Google Docs transcripts, and
+      excludes "Notes by Gemini" files.
+    Returns name, file_id, date, time, mime_type and link, newest first,
+    with truncated/next_cursor. Read content with download_file,
+    read_document or text_read_range.
+
+    Refusals: TRANSCRIPTS_NOT_CONFIGURED, MISSING_CRITERIA, INVALID_DATE,
+    INVALID_CURSOR.
+
+    Args:
+        date: One meeting date, YYYY-MM-DD.
+        date_from: Inclusive range start, YYYY-MM-DD.
+        date_to: Inclusive range end, YYYY-MM-DD.
+        keyword: Word or phrase to find in the transcript name or content.
+        max_results: Page size (default 20).
+        cursor: Opaque token from a prior truncated call.
+    """
+    return await transcripts_ops.find_transcript(
+        auth.get_drive_service(),
+        date=date,
+        date_from=date_from,
+        date_to=date_to,
+        keyword=keyword,
+        max_results=max_results,
         cursor=cursor,
     )
 
