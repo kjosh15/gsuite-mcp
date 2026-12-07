@@ -21,6 +21,7 @@ from gsuite_mcp import (
     drive_ops,
     gdoc_ops,
     gmail_ops,
+    outreach_exclusion,
     sheets_ops,
     text_ops,
     transcripts_ops,
@@ -1514,7 +1515,35 @@ async def update_file_metadata(
         }
 
 
+_EXCLUSION_DOC = """
+    OUTREACH EXCLUSION (enforced by the server on every draft write):
+    the owner's Exclusion_List_Outreach file is read (cached at most 2
+    minutes) and the draft is refused with OUTREACH_EXCLUDED, naming each
+    address and the rule, if any recipient is on a block list, is in
+    Exclusion_Pending_Classification, matches a severed relationship by
+    display name, or is at anthropic.com or openai.com (or another
+    allowlist-only domain in the file) without being on its Allowlist. If
+    the list cannot be read or parsed the draft is refused with
+    EXCLUSION_LIST_UNAVAILABLE (fail closed). The server does NOT judge
+    whether someone at a personal address works at Anthropic or OpenAI; that
+    check stays with you. Only the owner can approve an exception: then pass
+    exclusion_override_reason with their reason. Every override is logged
+    (date, address, rule, draft id, reason) and the response carries
+    ``exclusion_override``; if it cannot be logged, nothing is kept
+    (OVERRIDE_LOG_NOT_CONFIGURED or OVERRIDE_LOG_FAILED).
+    exclusion_override_reason: Only when the owner has approved drafting to
+    an excluded address. State their reason.
+"""
+
+
+def _with_exclusion_doc(fn):
+    """Fill the shared OUTREACH EXCLUSION text into a draft tool's docstring."""
+    fn.__doc__ = fn.__doc__.replace("{_EXCLUSION_DOC}", _EXCLUSION_DOC)
+    return fn
+
+
 @mcp.tool()
+@_with_exclusion_doc
 async def create_reply_draft(
     thread_id: str,
     to: str,
@@ -1525,6 +1554,7 @@ async def create_reply_draft(
     bcc: Optional[str] = None,
     subject: Optional[str] = None,
     content_type: str = "html",
+    exclusion_override_reason: Optional[str] = None,
 ) -> dict[str, Any]:
     """Create a Gmail reply draft in a thread. Draft only: the owner sends.
 
@@ -1538,14 +1568,16 @@ async def create_reply_draft(
     - In-Reply-To and a full References chain are set, so Gmail threads it.
     - The body is always text/html; plain text is converted (paragraphs,
       unwrapped lines, bullet lists) so Gmail never shows hard wraps.
-
     - A body or subject containing an em-dash (U+2014, or &mdash;) is refused
       with EM_DASH_IN_BODY, listing line, column and excerpt. Never rewritten.
+    - Every To, Cc and Bcc address is checked against the owner's outreach
+      exclusion list (see OUTREACH EXCLUSION below).
 
     Refusals: NO_MESSAGE_WITH_RECIPIENT (lists the thread's participants);
     ANCHOR_MISMATCH when ``in_reply_to_message_id`` is given and is not the
     resolved anchor (names the correct message; pass override_anchor=True to
     reply to the given message anyway); MESSAGE_NOT_IN_THREAD.
+{_EXCLUSION_DOC}
 
     Args:
         thread_id: Gmail thread ID.
@@ -1570,10 +1602,13 @@ async def create_reply_draft(
         bcc=bcc,
         subject=subject,
         content_type=content_type,
+        gate=outreach_exclusion.ExclusionGate(
+            auth.get_drive_service(), exclusion_override_reason),
     )
 
 
 @mcp.tool()
+@_with_exclusion_doc
 async def create_new_draft(
     to: str,
     subject: str,
@@ -1581,6 +1616,7 @@ async def create_new_draft(
     cc: Optional[str] = None,
     bcc: Optional[str] = None,
     content_type: str = "html",
+    exclusion_override_reason: Optional[str] = None,
 ) -> dict[str, Any]:
     """Create a Gmail draft that starts a NEW thread. Draft only: the owner sends.
 
@@ -1591,7 +1627,9 @@ async def create_new_draft(
       unwrapped lines, bullet lists) so Gmail never shows hard wraps.
     - A body or subject containing an em-dash (U+2014, or &mdash;) is refused
       with EM_DASH_IN_BODY, listing line, column and excerpt. Never rewritten.
-
+    - Every To, Cc and Bcc address is checked against the owner's outreach
+      exclusion list (see OUTREACH EXCLUSION below).
+{_EXCLUSION_DOC}
     Args:
         to: Recipient address(es), comma separated.
         subject: Subject line.
@@ -1608,10 +1646,13 @@ async def create_new_draft(
         cc=cc,
         bcc=bcc,
         content_type=content_type,
+        gate=outreach_exclusion.ExclusionGate(
+            auth.get_drive_service(), exclusion_override_reason),
     )
 
 
 @mcp.tool()
+@_with_exclusion_doc
 async def update_reply_draft(
     draft_id: str,
     body: str,
@@ -1620,6 +1661,7 @@ async def update_reply_draft(
     bcc: Optional[str] = None,
     subject: Optional[str] = None,
     content_type: str = "html",
+    exclusion_override_reason: Optional[str] = None,
 ) -> dict[str, Any]:
     """Replace the body of an existing Gmail reply draft. Draft only: the owner sends.
 
@@ -1628,11 +1670,13 @@ async def update_reply_draft(
     the draft into a standalone message; this one keeps the draft's thread,
     In-Reply-To, References, subject and recipients unless you override them.
     The body is always text/html (plain text is converted, no hard wraps).
+    The draft's final To, Cc and Bcc are checked against the owner's
+    outreach exclusion list (see OUTREACH EXCLUSION below).
 
     Refusals: EM_DASH_IN_BODY (body or subject contains U+2014; never
     rewritten); DRAFT_NOT_FOUND; NOT_A_REPLY_DRAFT (the draft has no
     In-Reply-To; use create_new_draft for new threads).
-
+{_EXCLUSION_DOC}
     Args:
         draft_id: Gmail draft ID.
         body: The new full body, HTML or plain text.
@@ -1651,6 +1695,8 @@ async def update_reply_draft(
         bcc=bcc,
         subject=subject,
         content_type=content_type,
+        gate=outreach_exclusion.ExclusionGate(
+            auth.get_drive_service(), exclusion_override_reason),
     )
 
 

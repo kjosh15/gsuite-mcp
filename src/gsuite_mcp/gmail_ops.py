@@ -185,6 +185,7 @@ async def create_reply_draft(
     bcc: Optional[str] = None,
     subject: Optional[str] = None,
     content_type: str = "html",
+    gate=None,
 ) -> dict[str, Any]:
     """Create a Gmail draft replying in a thread, anchored to the right message.
 
@@ -216,6 +217,10 @@ async def create_reply_draft(
     refusal = em_dash_refusal(body, subject)
     if refusal:
         return refusal
+    if gate is not None:
+        refusal = await gate.check(to, cc, bcc)
+        if refusal:
+            return refusal
     thread = await asyncio.to_thread(
         lambda: gmail_service.users()
         .threads()
@@ -284,7 +289,7 @@ async def create_reply_draft(
         .execute()
     )
 
-    return {
+    return await _finish_created(gmail_service, gate, draft, {
         "draft_id": draft["id"],
         "message_id": draft["message"]["id"],
         "thread_id": draft["message"]["threadId"],
@@ -293,7 +298,27 @@ async def create_reply_draft(
         "to": to,
         "anchored_to": _anchor_summary(parent),
         "confirmation": f"Draft created in thread {thread_id}",
-    }
+    })
+
+
+async def _finish_created(gmail_service, gate, draft: dict, result: dict) -> dict:
+    """Log any exclusion override for a new draft; delete the draft if that fails.
+
+    An override that cannot be logged must not leave a draft behind, so the
+    draft is deleted (drafts.delete, never a send) and the error returned.
+    """
+    if gate is None:
+        return result
+    log_error = await gate.record_override(draft["id"])
+    if log_error:
+        await asyncio.to_thread(
+            lambda: gmail_service.users().drafts()
+            .delete(userId="me", id=draft["id"]).execute()
+        )
+        return {**log_error, "draft_deleted": True}
+    if gate.override_summary:
+        result["exclusion_override"] = gate.override_summary
+    return result
 
 
 def _build_raw_draft(
@@ -328,6 +353,7 @@ async def create_new_draft(
     cc: Optional[str] = None,
     bcc: Optional[str] = None,
     content_type: str = "html",
+    gate=None,
 ) -> dict[str, Any]:
     """Create a Gmail draft that starts a new thread. Never sends.
 
@@ -338,6 +364,10 @@ async def create_new_draft(
     refusal = em_dash_refusal(body, subject)
     if refusal:
         return refusal
+    if gate is not None:
+        refusal = await gate.check(to, cc, bcc)
+        if refusal:
+            return refusal
     raw = _build_raw_draft(body, content_type, to, subject, cc, bcc)
     draft = await asyncio.to_thread(
         lambda: gmail_service.users()
@@ -345,14 +375,14 @@ async def create_new_draft(
         .create(userId="me", body={"message": {"raw": raw}})
         .execute()
     )
-    return {
+    return await _finish_created(gmail_service, gate, draft, {
         "draft_id": draft["id"],
         "message_id": draft["message"]["id"],
         "thread_id": draft["message"].get("threadId", ""),
         "subject": subject,
         "to": to,
         "confirmation": "New-thread draft created",
-    }
+    })
 
 
 def _http_status(exc: HttpError) -> int:
@@ -368,8 +398,12 @@ async def update_reply_draft(
     bcc: Optional[str] = None,
     subject: Optional[str] = None,
     content_type: str = "html",
+    gate=None,
 ) -> dict[str, Any]:
     """Replace a reply draft's body, keeping its thread and reply headers.
+
+    ``gate`` (an outreach_exclusion.ExclusionGate) checks the final To, Cc
+    and Bcc before writing; the same applies to the two create functions.
 
     threadId, In-Reply-To, References, Subject and recipients are carried over
     from the existing draft unless overridden. Passing an empty string for
@@ -416,6 +450,15 @@ async def update_reply_draft(
     cc = _get_header(headers, "Cc") if cc is None else cc
     bcc = _get_header(headers, "Bcc") if bcc is None else bcc
     subject = _get_header(headers, "Subject") if subject is None else subject
+    if gate is not None:
+        # Check the recipients the draft will have after this update, and
+        # log any override before writing, since an update cannot be undone.
+        refusal = await gate.check(to, cc, bcc)
+        if refusal:
+            return refusal
+        log_error = await gate.record_override(draft_id)
+        if log_error:
+            return log_error
     raw = _build_raw_draft(body, content_type, to, subject, cc, bcc,
                            in_reply_to, _get_header(headers, "References"))
     updated = await asyncio.to_thread(
@@ -428,7 +471,7 @@ async def update_reply_draft(
         )
         .execute()
     )
-    return {
+    result = {
         "draft_id": updated["id"],
         "message_id": updated["message"]["id"],
         "thread_id": updated["message"].get("threadId", thread_id),
@@ -437,6 +480,9 @@ async def update_reply_draft(
         "to": to,
         "confirmation": f"Draft {draft_id} updated in thread {thread_id}",
     }
+    if gate is not None and gate.override_summary:
+        result["exclusion_override"] = gate.override_summary
+    return result
 
 
 _ADDRESS_RE = re.compile(r"^[^\s@\"'()<>,;:]+@[^\s@\"'()<>,;:]+\.[^\s@\"'()<>,;:]+$")
