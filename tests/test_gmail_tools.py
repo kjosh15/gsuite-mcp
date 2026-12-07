@@ -120,3 +120,17 @@ async def test_update_reply_draft_tool_delegates(mock_gmail):
     assert kwargs["body"] == "Hi"
     assert kwargs["cc"] == ""
     assert kwargs["to"] is None
+
+
+@pytest.mark.asyncio
+async def test_correspondence_status_tool_delegates(mock_gmail):
+    with patch("gsuite_mcp.gmail_ops.correspondence_status",
+               new_callable=AsyncMock) as m:
+        m.return_value = {"complete": True}
+        from gsuite_mcp.server import correspondence_status
+
+        result = await correspondence_status(addresses=["a@x.com"], cursor="c")
+
+    assert result == {"complete": True}
+    assert m.call_args.kwargs["addresses"] == ["a@x.com"]
+    assert m.call_args.kwargs["cursor"] == "c"

@@ -404,6 +404,173 @@ async def update_reply_draft(
     }
 
 
+_ADDRESS_RE = re.compile(r"^[^\s@\"'()<>,;:]+@[^\s@\"'()<>,;:]+\.[^\s@\"'()<>,;:]+$")
+_STATUS_HEADERS = ["From", "To", "Cc", "Bcc", "Date", "Subject"]
+_DRAFTS_PAGE_SIZE = 50
+_SCHEDULED_SENDS = {
+    "status": "unknown",
+    "reason": (
+        "The Gmail API does not expose scheduled sends, so a scheduled "
+        "message to this person may exist and is not reported here."
+    ),
+}
+_EXCLUDED = "Spam and Trash are not searched."
+
+
+def _headers_of(msg: dict) -> list[dict]:
+    return msg.get("payload", {}).get("headers", [])
+
+
+def _from_them(addr: str):
+    return lambda m: (
+        "DRAFT" not in m.get("labelIds", [])
+        and addr in _addresses(_get_header(_headers_of(m), "From"))
+    )
+
+
+def _from_me_to(addr: str):
+    def match(m: dict) -> bool:
+        h = _headers_of(m)
+        return "SENT" in m.get("labelIds", []) and addr in _addresses(
+            _get_header(h, "To"), _get_header(h, "Cc"), _get_header(h, "Bcc")
+        )
+    return match
+
+
+async def _newest_matching(gmail_service, query: str, match) -> Optional[dict]:
+    """Newest message matching ``match``, found via search then thread check.
+
+    Search finds the most recent hit; its thread is then read in full so a
+    newer message in the same thread is not missed.
+    """
+    found = await asyncio.to_thread(
+        lambda: gmail_service.users().messages()
+        .list(userId="me", q=query, maxResults=1, includeSpamTrash=False)
+        .execute()
+    )
+    hits = found.get("messages", [])
+    if not hits:
+        return None
+    thread_id = hits[0]["threadId"]
+    thread = await asyncio.to_thread(
+        lambda: gmail_service.users().threads()
+        .get(userId="me", id=thread_id, format="metadata",
+             metadataHeaders=_STATUS_HEADERS)
+        .execute()
+    )
+    matches = [m for m in thread.get("messages", []) if match(m)]
+    if not matches:
+        return None
+    newest = max(matches, key=lambda m: int(m.get("internalDate", "0")))
+    h = _headers_of(newest)
+    return {
+        "message_id": newest.get("id", ""),
+        "thread_id": newest.get("threadId", thread_id),
+        "date": _get_header(h, "Date"),
+        "subject": _get_header(h, "Subject"),
+    }
+
+
+async def _drafts_to(gmail_service, addr: str, page_token: Optional[str]):
+    """One page of drafts addressed to addr. Returns (drafts, next_page_token)."""
+    query = f"to:{addr} OR cc:{addr} OR bcc:{addr}"
+    page = await asyncio.to_thread(
+        lambda: gmail_service.users().drafts()
+        .list(userId="me", q=query, maxResults=_DRAFTS_PAGE_SIZE,
+              pageToken=page_token)
+        .execute()
+    )
+    out = []
+    for stub in page.get("drafts", []):
+        draft = await asyncio.to_thread(
+            lambda: gmail_service.users().drafts()
+            .get(userId="me", id=stub["id"], format="metadata",
+                 metadataHeaders=["Subject", "Date"])
+            .execute()
+        )
+        msg = draft.get("message", {})
+        h = _headers_of(msg)
+        out.append({
+            "draft_id": draft.get("id", stub["id"]),
+            "message_id": msg.get("id", ""),
+            "thread_id": msg.get("threadId", ""),
+            "date": _get_header(h, "Date"),
+            "subject": _get_header(h, "Subject"),
+        })
+    return out, page.get("nextPageToken")
+
+
+async def correspondence_status(
+    gmail_service,
+    addresses: list[str],
+    cursor: Optional[str] = None,
+) -> dict[str, Any]:
+    """Where things stand with each address: newest each way, and every draft.
+
+    For each address: the newest message from them, the newest message the
+    owner sent to them (To, Cc or Bcc), and every draft addressed to them.
+    Drafts come 50 per address per call; more set ``truncated`` and a
+    ``next_cursor`` that continues only the addresses with drafts left.
+    """
+    wanted = [a.strip().lower() for a in addresses]
+    bad = [a for a in wanted if not _ADDRESS_RE.match(a)]
+    if bad or not wanted:
+        return {
+            "error": "INVALID_ADDRESS",
+            "retryable": False,
+            "message": f"Not a plain email address: {bad or addresses}",
+        }
+
+    tokens: dict[str, Optional[str]] = {a: None for a in wanted}
+    if cursor is not None:
+        try:
+            payload = pagination.decode_cursor(cursor)
+            if payload.get("kind") != "correspondence":
+                raise ValueError("wrong cursor kind")
+            tokens = dict(payload["draft_tokens"])
+            if not set(tokens) <= set(wanted):
+                raise ValueError("cursor addresses differ from request")
+        except (ValueError, KeyError, TypeError):
+            return {
+                "error": "INVALID_CURSOR",
+                "retryable": False,
+                "message": "Cursor is malformed or does not match these addresses.",
+            }
+
+    entries = []
+    pending: dict[str, str] = {}
+    for addr in tokens:
+        them = await _newest_matching(gmail_service, f"from:{addr}", _from_them(addr))
+        mine = await _newest_matching(
+            gmail_service,
+            f"in:sent (to:{addr} OR cc:{addr} OR bcc:{addr})",
+            _from_me_to(addr),
+        )
+        drafts, next_token = await _drafts_to(gmail_service, addr, tokens[addr])
+        if next_token:
+            pending[addr] = next_token
+        entries.append({
+            "address": addr,
+            "newest_from_them": them,
+            "newest_from_me": mine,
+            "drafts": drafts,
+            "drafts_truncated": bool(next_token),
+        })
+
+    truncated = bool(pending)
+    return {
+        "addresses": entries,
+        "complete": not truncated,
+        "truncated": truncated,
+        "next_cursor": (
+            pagination.encode_cursor({"kind": "correspondence", "draft_tokens": pending})
+            if truncated else None
+        ),
+        "scheduled_sends": dict(_SCHEDULED_SENDS),
+        "excluded": _EXCLUDED,
+    }
+
+
 def _decode_part(data: str) -> str:
     """Base64url-decode a Gmail message part body, tolerating missing padding."""
     if not data:

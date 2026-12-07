@@ -1616,6 +1616,41 @@ async def update_reply_draft(
 
 
 @mcp.tool()
+async def correspondence_status(
+    addresses: list[str],
+    cursor: Optional[str] = None,
+) -> dict[str, Any]:
+    """Where things stand with one or more people by email address. Read only.
+
+    Use this, not native Gmail search, before saying anyone "never replied",
+    "hasn't heard back" or "has no draft". Native search shows only the first
+    few messages of a thread, so it misses later replies and drafts. For each
+    address this returns:
+    - newest_from_them: the newest message from them, checked against its
+      whole thread so a later reply in the same thread is not missed;
+    - newest_from_me: the newest message the owner sent them (To, Cc or Bcc);
+    - drafts: every draft addressed to them (To, Cc or Bcc).
+    Each entry has date, subject, thread id and message or draft id. ``None``
+    or ``[]`` with ``complete: true`` is a positive "none found".
+
+    Never silently cut: drafts come 50 per address per call; more sets
+    ``truncated: true``, ``complete: false`` and a ``next_cursor``. Pass the
+    same addresses with that cursor to continue. ``scheduled_sends`` is always
+    "unknown" (the Gmail API does not expose them). Spam and Trash are not
+    searched; the response says so in ``excluded``.
+
+    Args:
+        addresses: Plain email addresses, e.g. ["alice@example.com"].
+        cursor: Opaque token from a prior truncated call.
+    """
+    return await gmail_ops.correspondence_status(
+        gmail_service=auth.get_gmail_service(),
+        addresses=addresses,
+        cursor=cursor,
+    )
+
+
+@mcp.tool()
 async def deliver_to_inbox(
     subject: str,
     body: str,
