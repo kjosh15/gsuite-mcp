@@ -1516,38 +1516,52 @@ async def update_file_metadata(
 @mcp.tool()
 async def create_reply_draft(
     thread_id: str,
-    in_reply_to_message_id: str,
     to: str,
     body: str,
+    in_reply_to_message_id: Optional[str] = None,
+    override_anchor: bool = False,
     cc: Optional[str] = None,
     bcc: Optional[str] = None,
     subject: Optional[str] = None,
     content_type: str = "html",
 ) -> dict[str, Any]:
-    """Create a Gmail draft replying to a message in a thread.
+    """Create a Gmail reply draft in a thread. Draft only: the owner sends.
 
-    Fetches the original message headers to set In-Reply-To and References,
-    then creates a draft attached to the given thread. Draft-only — does not
-    send. The human reviews and sends from Gmail.
+    Use this instead of the native Gmail connector's reply/create_draft tools.
+    Guarantees the native tools do not give:
+    - The draft replies to the newest message in the thread that is FROM OR
+      TO the recipient, not merely the newest message (side branches that
+      leave the recipient out are skipped). The response's ``anchored_to``
+      ({message_id, from, date, snippet}) says which message; show it to the
+      owner.
+    - In-Reply-To and a full References chain are set, so Gmail threads it.
+    - The body is always text/html; plain text is converted (paragraphs,
+      unwrapped lines, bullet lists) so Gmail never shows hard wraps.
+
+    Refusals: NO_MESSAGE_WITH_RECIPIENT (lists the thread's participants);
+    ANCHOR_MISMATCH when ``in_reply_to_message_id`` is given and is not the
+    resolved anchor (names the correct message; pass override_anchor=True to
+    reply to the given message anyway); MESSAGE_NOT_IN_THREAD.
 
     Args:
         thread_id: Gmail thread ID.
-        in_reply_to_message_id: Gmail message ID being replied to.
-        to: Recipient email address.
-        body: Draft body, HTML or plain text. Plain text is converted to HTML
-            (paragraphs, unwrapped lines, bullet lists) so Gmail never shows
-            hard wraps.
+        to: Recipient address(es), comma separated.
+        body: Draft body, HTML or plain text.
+        in_reply_to_message_id: Optional. Omit it to let the server choose.
+        override_anchor: Reply to in_reply_to_message_id even if it is not
+            the newest message from or to the recipient.
         cc: Optional CC recipients.
         bcc: Optional BCC recipients.
         subject: Override auto-generated 'Re: <original subject>'.
-        content_type: 'html' (default) or 'plain'. The draft is always text/html.
+        content_type: Advisory only. The draft is always text/html.
     """
     return await gmail_ops.create_reply_draft(
         gmail_service=auth.get_gmail_service(),
         thread_id=thread_id,
-        in_reply_to_message_id=in_reply_to_message_id,
         to=to,
         body=body,
+        in_reply_to_message_id=in_reply_to_message_id,
+        override_anchor=override_anchor,
         cc=cc,
         bcc=bcc,
         subject=subject,

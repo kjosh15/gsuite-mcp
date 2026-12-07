@@ -1,11 +1,11 @@
-"""Gmail API operations — thread-aware draft creation and inbox delivery."""
+"""Gmail API operations: thread-aware draft creation and inbox delivery."""
 
 import asyncio
 import base64
 import html
 import re
 from email.mime.text import MIMEText
-from email.utils import formatdate
+from email.utils import formatdate, getaddresses
 from typing import Any, Optional
 
 from gsuite_mcp import gmail_quotes, pagination
@@ -73,53 +73,159 @@ def _html_body(body: str, content_type: str) -> str:
     return "".join(parts)
 
 
+_ANCHOR_HEADERS = ["From", "To", "Cc", "Date", "Message-ID", "References", "Subject"]
+
+
+def _addresses(*values: str) -> set[str]:
+    """Lower-cased bare addresses parsed from one or more header values."""
+    # Parse each value on its own: strict parsing rejects the whole batch
+    # when any one value is empty.
+    found: set[str] = set()
+    for value in values:
+        if value and value.strip():
+            found |= {a.lower() for _, a in getaddresses([value]) if "@" in a}
+    return found
+
+
+def _message_addresses(msg: dict) -> set[str]:
+    headers = msg.get("payload", {}).get("headers", [])
+    return _addresses(*(_get_header(headers, h) for h in ("From", "To", "Cc")))
+
+
+def resolve_reply_anchor(thread: dict, to: str) -> Optional[dict]:
+    """Return the newest non-draft message from or to any address in ``to``.
+
+    The newest message in a thread can belong to a side branch that leaves
+    the recipient out, so the anchor is the newest message whose From, To or
+    Cc includes one of the recipients. Returns None when no message matches.
+    """
+    wanted = _addresses(to)
+    candidates = [
+        m for m in thread.get("messages", [])
+        if "DRAFT" not in m.get("labelIds", []) and wanted & _message_addresses(m)
+    ]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda m: int(m.get("internalDate", "0")))
+
+
+def _snippet(msg: dict, words: int = 12) -> str:
+    return " ".join(html.unescape(msg.get("snippet", "")).split()[:words])
+
+
+def _anchor_summary(msg: dict) -> dict[str, str]:
+    headers = msg.get("payload", {}).get("headers", [])
+    return {
+        "message_id": msg.get("id", ""),
+        "from": _get_header(headers, "From"),
+        "date": _get_header(headers, "Date"),
+        "snippet": _snippet(msg),
+    }
+
+
+def _thread_participants(thread: dict) -> list[str]:
+    found: set[str] = set()
+    for m in thread.get("messages", []):
+        if "DRAFT" not in m.get("labelIds", []):
+            found |= _message_addresses(m)
+    return sorted(found)
+
+
 async def create_reply_draft(
     gmail_service,
     thread_id: str,
-    in_reply_to_message_id: str,
     to: str,
     body: str,
+    in_reply_to_message_id: Optional[str] = None,
+    override_anchor: bool = False,
     cc: Optional[str] = None,
     bcc: Optional[str] = None,
     subject: Optional[str] = None,
     content_type: str = "html",
 ) -> dict[str, Any]:
-    """Create a Gmail draft replying to a specific message in a thread.
+    """Create a Gmail draft replying in a thread, anchored to the right message.
+
+    The parent is the newest non-draft message in the thread from or to any
+    address in ``to`` (see resolve_reply_anchor). A supplied
+    ``in_reply_to_message_id`` that differs from that anchor is refused with
+    ANCHOR_MISMATCH unless ``override_anchor`` is True.
 
     Args:
         gmail_service: Authenticated Gmail API service object.
         thread_id: Gmail thread ID to attach the draft to.
-        in_reply_to_message_id: Gmail message ID of the message being replied to.
-        to: Recipient email address.
+        to: Recipient address(es), comma separated.
         body: Draft body, HTML or plain text (plain is converted to HTML).
+        in_reply_to_message_id: Optional Gmail message ID the caller expects
+            to reply to. Checked against the resolved anchor.
+        override_anchor: Use ``in_reply_to_message_id`` even when it is not
+            the resolved anchor.
         cc: Optional CC recipients.
         bcc: Optional BCC recipients.
-        subject: Optional subject override. Auto-generates 'Re: <original>' if omitted.
-        content_type: 'html' (default) or 'plain'. Advisory only: the draft is
-            always text/html, and any body without HTML tags is converted by
-            _html_body.
+        subject: Optional subject override. Auto-generates 'Re: <original>'.
+        content_type: Advisory only: the draft is always text/html.
 
     Returns:
         dict with draft_id, message_id, thread_id, in_reply_to, subject, to,
-        confirmation.
+        anchored_to, confirmation; or an error dict
+        (NO_MESSAGE_WITH_RECIPIENT, ANCHOR_MISMATCH, MESSAGE_NOT_IN_THREAD).
     """
-    # 1. Fetch the original message to get RFC 2822 Message-ID and Subject
-    original = await asyncio.to_thread(
+    thread = await asyncio.to_thread(
         lambda: gmail_service.users()
-        .messages()
-        .get(userId="me", id=in_reply_to_message_id, format="metadata",
-             metadataHeaders=["Message-ID", "Subject"])
+        .threads()
+        .get(userId="me", id=thread_id, format="metadata",
+             metadataHeaders=_ANCHOR_HEADERS)
         .execute()
     )
-    headers = original.get("payload", {}).get("headers", [])
+    anchor = resolve_reply_anchor(thread, to)
+    if anchor is None:
+        return {
+            "error": "NO_MESSAGE_WITH_RECIPIENT",
+            "retryable": False,
+            "participants": _thread_participants(thread),
+            "message": (
+                f"No message in thread {thread_id} is from or to {to}. "
+                "Check the recipient against the participants listed."
+            ),
+        }
+
+    parent = anchor
+    if in_reply_to_message_id and in_reply_to_message_id != anchor.get("id"):
+        if not override_anchor:
+            correct = _anchor_summary(anchor)
+            return {
+                "error": "ANCHOR_MISMATCH",
+                "retryable": False,
+                "correct_anchor": correct,
+                "message": (
+                    f"The newest message from or to {to} is {correct['message_id']}"
+                    f" from {correct['from']} on {correct['date']}, not "
+                    f"{in_reply_to_message_id}. Omit in_reply_to_message_id, or "
+                    "pass override_anchor=True to reply to it anyway."
+                ),
+            }
+        parent = next(
+            (m for m in thread.get("messages", [])
+             if m.get("id") == in_reply_to_message_id),
+            None,
+        )
+        if parent is None:
+            return {
+                "error": "MESSAGE_NOT_IN_THREAD",
+                "retryable": False,
+                "message": (
+                    f"Message {in_reply_to_message_id} is not in thread {thread_id}."
+                ),
+            }
+
+    headers = parent.get("payload", {}).get("headers", [])
     rfc_message_id = _get_header(headers, "Message-ID")
-    original_subject = _get_header(headers, "Subject")
-
-    # 2. Determine subject
+    references = " ".join(
+        x for x in (_get_header(headers, "References"), rfc_message_id) if x
+    )
     if subject is None:
-        subject = _make_reply_subject(original_subject)
+        subject = _make_reply_subject(_get_header(headers, "Subject"))
 
-    # 3. Build MIME message. Always text/html: plain drafts render hard-wrapped.
+    # Always text/html: plain drafts render hard-wrapped.
     msg = MIMEText(_html_body(body, content_type), "html", "utf-8")
     msg["To"] = to
     msg["Subject"] = subject
@@ -129,12 +235,9 @@ async def create_reply_draft(
         msg["Bcc"] = bcc
     if rfc_message_id:
         msg["In-Reply-To"] = rfc_message_id
-        msg["References"] = rfc_message_id
+        msg["References"] = references
 
-    # 4. Base64url encode
     raw = base64.urlsafe_b64encode(msg.as_bytes()).decode("ascii")
-
-    # 5. Create draft with threadId
     draft = await asyncio.to_thread(
         lambda: gmail_service.users()
         .drafts()
@@ -152,6 +255,7 @@ async def create_reply_draft(
         "in_reply_to": rfc_message_id,
         "subject": subject,
         "to": to,
+        "anchored_to": _anchor_summary(parent),
         "confirmation": f"Draft created in thread {thread_id}",
     }
 

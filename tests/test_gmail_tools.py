@@ -89,3 +89,18 @@ async def test_create_reply_draft_api_error_propagates(mock_gmail):
                 to="a@example.com",
                 body="test",
             )
+
+
+@pytest.mark.asyncio
+async def test_create_reply_draft_message_id_optional_and_override_passes_through(
+    mock_gmail, mock_create_reply_draft
+):
+    from gsuite_mcp.server import create_reply_draft
+
+    await create_reply_draft(thread_id="t1", to="a@example.com", body="Hi")
+    assert mock_create_reply_draft.call_args.kwargs["in_reply_to_message_id"] is None
+    assert mock_create_reply_draft.call_args.kwargs["override_anchor"] is False
+
+    await create_reply_draft(thread_id="t1", to="a@example.com", body="Hi",
+                             in_reply_to_message_id="m9", override_anchor=True)
+    assert mock_create_reply_draft.call_args.kwargs["override_anchor"] is True

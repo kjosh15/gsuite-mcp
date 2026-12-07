@@ -8,22 +8,26 @@ import pytest
 
 
 def _make_gmail_service(original_headers=None, draft_response=None):
-    """Build a mock Gmail service with messages().get() and drafts().create()."""
+    """Build a mock Gmail service with threads().get() and drafts().create()."""
     svc = MagicMock()
 
-    # messages().get() → returns an original message with headers
     if original_headers is None:
         original_headers = [
             {"name": "Message-ID", "value": "<orig123@mail.gmail.com>"},
             {"name": "Subject", "value": "Q3 Planning"},
         ]
-    msg_get = MagicMock()
-    msg_get.execute.return_value = {
-        "id": "msg_abc",
-        "threadId": "thread_xyz",
-        "payload": {"headers": original_headers},
+    # The anchor message is addressed to every recipient these tests use.
+    headers = original_headers + [
+        {"name": "From", "value": "alice@example.com"},
+        {"name": "To", "value": "bob@example.com, cc@example.com, a@example.com,"
+                                " x@example.com"},
+    ]
+    svc.users().threads().get.return_value.execute.return_value = {
+        "messages": [{
+            "id": "msg_abc", "internalDate": "1", "labelIds": [],
+            "snippet": "", "payload": {"headers": headers},
+        }],
     }
-    svc.users().messages().get.return_value = msg_get
 
     # drafts().create() → returns a created draft
     if draft_response is None:
@@ -110,7 +114,7 @@ async def test_no_double_re_prefix():
     result = await create_reply_draft(
         gmail_service=svc,
         thread_id="t1",
-        in_reply_to_message_id="m1",
+        in_reply_to_message_id="msg_abc",
         to="cc@example.com",
         body="Got it.",
     )
@@ -128,7 +132,7 @@ async def test_cc_bcc_passed_through():
     await create_reply_draft(
         gmail_service=svc,
         thread_id="t1",
-        in_reply_to_message_id="m1",
+        in_reply_to_message_id="msg_abc",
         to="a@example.com",
         body="FYI.",
         cc="b@example.com",
@@ -153,7 +157,7 @@ async def test_html_content_type():
     await create_reply_draft(
         gmail_service=svc,
         thread_id="t1",
-        in_reply_to_message_id="m1",
+        in_reply_to_message_id="msg_abc",
         to="a@example.com",
         body="<h1>Hello</h1>",
         content_type="html",
@@ -176,7 +180,7 @@ async def test_thread_id_in_draft_body():
     await create_reply_draft(
         gmail_service=svc,
         thread_id="thread_custom",
-        in_reply_to_message_id="m1",
+        in_reply_to_message_id="msg_abc",
         to="x@example.com",
         body="test",
     )

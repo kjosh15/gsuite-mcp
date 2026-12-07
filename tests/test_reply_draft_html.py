@@ -32,11 +32,15 @@ WRAPPED_BODY = (
 
 def _gmail_service():
     svc = MagicMock()
-    svc.users().messages().get.return_value.execute.return_value = {
-        "payload": {"headers": [
-            {"name": "Message-ID", "value": "<orig@mail.gmail.com>"},
-            {"name": "Subject", "value": "SOW"},
-        ]},
+    svc.users().threads().get.return_value.execute.return_value = {
+        "messages": [{
+            "id": "m0", "internalDate": "1", "labelIds": [], "snippet": "",
+            "payload": {"headers": [
+                {"name": "Message-ID", "value": "<orig@mail.gmail.com>"},
+                {"name": "Subject", "value": "SOW"},
+                {"name": "From", "value": "a@example.com"},
+            ]},
+        }],
     }
     svc.users().drafts().create.return_value.execute.return_value = {
         "id": "d1", "message": {"id": "m1", "threadId": "t1"},
