@@ -13,6 +13,9 @@ from starlette.testclient import TestClient
 
 from tests.test_oauth_server import BASE, _cfg
 
+# Also update the smoke-test count in scripts/deploy.sh when this changes.
+EXPECTED_TOOL_COUNT = 29
+
 API_KEY = "legacy-key-123"
 MCP_HEADERS = {
     "accept": "application/json, text/event-stream",
@@ -92,7 +95,7 @@ def test_oauth_door_rejects_legacy_api_key(app_client):
     assert r.status_code == 401
 
 
-def test_oauth_door_with_valid_token_lists_all_28_tools(app_client):
+def test_oauth_door_with_valid_token_lists_all_tools(app_client):
     client, cfg = app_client
     r = client.post(
         "/mcp-oauth",
@@ -100,7 +103,7 @@ def test_oauth_door_with_valid_token_lists_all_28_tools(app_client):
         headers={**MCP_HEADERS, "authorization": f"Bearer {_access_token(cfg)}"},
     )
     assert r.status_code == 200, r.text
-    assert len(_rpc_result(r)["tools"]) == 28
+    assert len(_rpc_result(r)["tools"]) == EXPECTED_TOOL_COUNT
 
 
 def test_oauth_door_with_valid_token_calls_a_tool(app_client):
@@ -138,7 +141,7 @@ def test_legacy_door_still_works_with_query_key(app_client):
     client, _ = app_client
     r = client.post(f"/mcp?key={API_KEY}", json=TOOLS_LIST, headers=MCP_HEADERS)
     assert r.status_code == 200, r.text
-    assert len(_rpc_result(r)["tools"]) == 28
+    assert len(_rpc_result(r)["tools"]) == EXPECTED_TOOL_COUNT
 
 
 def test_legacy_door_still_works_with_bearer_key(app_client):

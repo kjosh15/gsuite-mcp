@@ -1573,6 +1573,49 @@ async def create_reply_draft(
 
 
 @mcp.tool()
+async def update_reply_draft(
+    draft_id: str,
+    body: str,
+    to: Optional[str] = None,
+    cc: Optional[str] = None,
+    bcc: Optional[str] = None,
+    subject: Optional[str] = None,
+    content_type: str = "html",
+) -> dict[str, Any]:
+    """Replace the body of an existing Gmail reply draft. Draft only: the owner sends.
+
+    Use this instead of the native Gmail connector's update_draft for any
+    reply draft. The native tool drops In-Reply-To and References and turns
+    the draft into a standalone message; this one keeps the draft's thread,
+    In-Reply-To, References, subject and recipients unless you override them.
+    The body is always text/html (plain text is converted, no hard wraps).
+
+    Refusals: EM_DASH_IN_BODY (body or subject contains U+2014; never
+    rewritten); DRAFT_NOT_FOUND; NOT_A_REPLY_DRAFT (the draft has no
+    In-Reply-To; use create_new_draft for new threads).
+
+    Args:
+        draft_id: Gmail draft ID.
+        body: The new full body, HTML or plain text.
+        to: Optional new recipients. Omit to keep the draft's.
+        cc: Optional new CC. Omit to keep; empty string removes it.
+        bcc: Optional new BCC. Omit to keep; empty string removes it.
+        subject: Optional new subject. Omit to keep.
+        content_type: Advisory only. The draft is always text/html.
+    """
+    return await gmail_ops.update_reply_draft(
+        gmail_service=auth.get_gmail_service(),
+        draft_id=draft_id,
+        body=body,
+        to=to,
+        cc=cc,
+        bcc=bcc,
+        subject=subject,
+        content_type=content_type,
+    )
+
+
+@mcp.tool()
 async def deliver_to_inbox(
     subject: str,
     body: str,

@@ -104,3 +104,19 @@ async def test_create_reply_draft_message_id_optional_and_override_passes_throug
     await create_reply_draft(thread_id="t1", to="a@example.com", body="Hi",
                              in_reply_to_message_id="m9", override_anchor=True)
     assert mock_create_reply_draft.call_args.kwargs["override_anchor"] is True
+
+
+@pytest.mark.asyncio
+async def test_update_reply_draft_tool_delegates(mock_gmail):
+    with patch("gsuite_mcp.gmail_ops.update_reply_draft", new_callable=AsyncMock) as m:
+        m.return_value = {"draft_id": "d1"}
+        from gsuite_mcp.server import update_reply_draft
+
+        result = await update_reply_draft(draft_id="d1", body="Hi", cc="")
+
+    assert result == {"draft_id": "d1"}
+    kwargs = m.call_args.kwargs
+    assert kwargs["draft_id"] == "d1"
+    assert kwargs["body"] == "Hi"
+    assert kwargs["cc"] == ""
+    assert kwargs["to"] is None

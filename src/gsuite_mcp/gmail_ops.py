@@ -8,6 +8,8 @@ from email.mime.text import MIMEText
 from email.utils import formatdate, getaddresses
 from typing import Any, Optional
 
+from googleapiclient.errors import HttpError
+
 from gsuite_mcp import gmail_quotes, pagination
 
 
@@ -270,19 +272,8 @@ async def create_reply_draft(
     if subject is None:
         subject = _make_reply_subject(_get_header(headers, "Subject"))
 
-    # Always text/html: plain drafts render hard-wrapped.
-    msg = MIMEText(_html_body(body, content_type), "html", "utf-8")
-    msg["To"] = to
-    msg["Subject"] = subject
-    if cc:
-        msg["Cc"] = cc
-    if bcc:
-        msg["Bcc"] = bcc
-    if rfc_message_id:
-        msg["In-Reply-To"] = rfc_message_id
-        msg["References"] = references
-
-    raw = base64.urlsafe_b64encode(msg.as_bytes()).decode("ascii")
+    raw = _build_raw_draft(body, content_type, to, subject, cc, bcc,
+                           rfc_message_id, references)
     draft = await asyncio.to_thread(
         lambda: gmail_service.users()
         .drafts()
@@ -302,6 +293,114 @@ async def create_reply_draft(
         "to": to,
         "anchored_to": _anchor_summary(parent),
         "confirmation": f"Draft created in thread {thread_id}",
+    }
+
+
+def _build_raw_draft(
+    body: str,
+    content_type: str,
+    to: str,
+    subject: str,
+    cc: Optional[str] = None,
+    bcc: Optional[str] = None,
+    in_reply_to: str = "",
+    references: str = "",
+) -> str:
+    """Base64url MIME for a draft. Always text/html: plain drafts render hard-wrapped."""
+    msg = MIMEText(_html_body(body, content_type), "html", "utf-8")
+    msg["To"] = to
+    msg["Subject"] = subject
+    if cc:
+        msg["Cc"] = cc
+    if bcc:
+        msg["Bcc"] = bcc
+    if in_reply_to:
+        msg["In-Reply-To"] = in_reply_to
+        msg["References"] = references or in_reply_to
+    return base64.urlsafe_b64encode(msg.as_bytes()).decode("ascii")
+
+
+def _http_status(exc: HttpError) -> int:
+    return exc.resp.status if exc.resp else 0
+
+
+async def update_reply_draft(
+    gmail_service,
+    draft_id: str,
+    body: str,
+    to: Optional[str] = None,
+    cc: Optional[str] = None,
+    bcc: Optional[str] = None,
+    subject: Optional[str] = None,
+    content_type: str = "html",
+) -> dict[str, Any]:
+    """Replace a reply draft's body, keeping its thread and reply headers.
+
+    threadId, In-Reply-To, References, Subject and recipients are carried over
+    from the existing draft unless overridden. Passing an empty string for
+    cc or bcc removes it.
+
+    Returns:
+        dict with draft_id, message_id, thread_id, in_reply_to, subject, to;
+        or an error dict (EM_DASH_IN_BODY, DRAFT_NOT_FOUND, NOT_A_REPLY_DRAFT).
+    """
+    refusal = em_dash_refusal(body, subject)
+    if refusal:
+        return refusal
+    try:
+        existing = await asyncio.to_thread(
+            lambda: gmail_service.users()
+            .drafts()
+            .get(userId="me", id=draft_id, format="full")
+            .execute()
+        )
+    except HttpError as exc:
+        if _http_status(exc) in (400, 404):
+            return {
+                "error": "DRAFT_NOT_FOUND",
+                "retryable": False,
+                "message": f"No draft with id {draft_id}.",
+            }
+        raise
+
+    message = existing.get("message", {})
+    headers = message.get("payload", {}).get("headers", [])
+    in_reply_to = _get_header(headers, "In-Reply-To")
+    if not in_reply_to:
+        return {
+            "error": "NOT_A_REPLY_DRAFT",
+            "retryable": False,
+            "message": (
+                f"Draft {draft_id} has no In-Reply-To header, so it is not a "
+                "reply. Use create_new_draft for a new thread."
+            ),
+        }
+
+    thread_id = message.get("threadId", "")
+    to = _get_header(headers, "To") if to is None else to
+    cc = _get_header(headers, "Cc") if cc is None else cc
+    bcc = _get_header(headers, "Bcc") if bcc is None else bcc
+    subject = _get_header(headers, "Subject") if subject is None else subject
+    raw = _build_raw_draft(body, content_type, to, subject, cc, bcc,
+                           in_reply_to, _get_header(headers, "References"))
+    updated = await asyncio.to_thread(
+        lambda: gmail_service.users()
+        .drafts()
+        .update(
+            userId="me",
+            id=draft_id,
+            body={"id": draft_id, "message": {"raw": raw, "threadId": thread_id}},
+        )
+        .execute()
+    )
+    return {
+        "draft_id": updated["id"],
+        "message_id": updated["message"]["id"],
+        "thread_id": updated["message"].get("threadId", thread_id),
+        "in_reply_to": in_reply_to,
+        "subject": subject,
+        "to": to,
+        "confirmation": f"Draft {draft_id} updated in thread {thread_id}",
     }
 
 
