@@ -1574,6 +1574,44 @@ async def create_reply_draft(
 
 
 @mcp.tool()
+async def create_new_draft(
+    to: str,
+    subject: str,
+    body: str,
+    cc: Optional[str] = None,
+    bcc: Optional[str] = None,
+    content_type: str = "html",
+) -> dict[str, Any]:
+    """Create a Gmail draft that starts a NEW thread. Draft only: the owner sends.
+
+    Use this instead of the native Gmail connector's create_draft for any
+    email that is not a reply (for replies use create_reply_draft).
+    Guarantees the native tool does not give:
+    - The body is always text/html; plain text is converted (paragraphs,
+      unwrapped lines, bullet lists) so Gmail never shows hard wraps.
+    - A body or subject containing an em-dash (U+2014, or &mdash;) is refused
+      with EM_DASH_IN_BODY, listing line, column and excerpt. Never rewritten.
+
+    Args:
+        to: Recipient address(es), comma separated.
+        subject: Subject line.
+        body: Draft body, HTML or plain text.
+        cc: Optional CC recipients.
+        bcc: Optional BCC recipients.
+        content_type: Advisory only. The draft is always text/html.
+    """
+    return await gmail_ops.create_new_draft(
+        gmail_service=auth.get_gmail_service(),
+        to=to,
+        subject=subject,
+        body=body,
+        cc=cc,
+        bcc=bcc,
+        content_type=content_type,
+    )
+
+
+@mcp.tool()
 async def update_reply_draft(
     draft_id: str,
     body: str,

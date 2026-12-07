@@ -320,6 +320,41 @@ def _build_raw_draft(
     return base64.urlsafe_b64encode(msg.as_bytes()).decode("ascii")
 
 
+async def create_new_draft(
+    gmail_service,
+    to: str,
+    subject: str,
+    body: str,
+    cc: Optional[str] = None,
+    bcc: Optional[str] = None,
+    content_type: str = "html",
+) -> dict[str, Any]:
+    """Create a Gmail draft that starts a new thread. Never sends.
+
+    Returns:
+        dict with draft_id, message_id, thread_id, subject, to; or
+        EM_DASH_IN_BODY.
+    """
+    refusal = em_dash_refusal(body, subject)
+    if refusal:
+        return refusal
+    raw = _build_raw_draft(body, content_type, to, subject, cc, bcc)
+    draft = await asyncio.to_thread(
+        lambda: gmail_service.users()
+        .drafts()
+        .create(userId="me", body={"message": {"raw": raw}})
+        .execute()
+    )
+    return {
+        "draft_id": draft["id"],
+        "message_id": draft["message"]["id"],
+        "thread_id": draft["message"].get("threadId", ""),
+        "subject": subject,
+        "to": to,
+        "confirmation": "New-thread draft created",
+    }
+
+
 def _http_status(exc: HttpError) -> int:
     return exc.resp.status if exc.resp else 0
 
