@@ -1,6 +1,6 @@
 # Enforce the owner's email rules in gsuite-mcp
 
-Status on 2026-11-16: **approved, not started.** Build it on its own branch. Deploy it only after the OAuth migration ([2026-11-16-oauth-migration-phase2.md](2026-11-16-oauth-migration-phase2.md)) is finished. Building can start before that, because building changes nothing live.
+Status on 2026-12-07: **items 0 to 5 and the item 6 new-thread draft tool built** on branch `feat/gmail-rules-enforcement`, plus the outreach exclusion gate. Not deployed. (Status on 2026-11-16 was: approved, not started.) Build it on its own branch. Deploy it only after the OAuth migration ([2026-11-16-oauth-migration-phase2.md](2026-11-16-oauth-migration-phase2.md)) is finished. Building can start before that, because building changes nothing live.
 
 ## Why
 

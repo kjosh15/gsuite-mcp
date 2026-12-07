@@ -4,7 +4,7 @@
 
 Two planned pieces of work, in this order:
 1. `docs/plans/2026-11-16-oauth-migration-phase2.md`: finish the OAuth migration. It is paused at phase 1. Ask the owner for a yes before every deploy, rotation or deletion.
-2. `docs/plans/2026-11-16-gmail-rules-enforcement.md`: enforce the owner's email rules in code. Build it on its own branch and deploy it after item 1 is finished.
+2. `docs/plans/2026-11-16-gmail-rules-enforcement.md`: enforce the owner's email rules in code. Items 0 to 5, the new-thread draft tool and the outreach exclusion gate are built on branch `feat/gmail-rules-enforcement` (2026-12-07), not merged or deployed. Deploy after item 1 is finished. Calendar guest protection (item B of the 2026-12 brief) is not built: it needs a new OAuth consent.
 
 Account-specific IDs (routines, connectors, revisions, folder) are in Claude Code project memory, not in this public repo.
 
@@ -44,8 +44,10 @@ uv run python -m gsuite_mcp.auth_setup
 - `src/gsuite_mcp/retry.py` — retry helper with exponential backoff for transient Google API errors (5xx, 429)
 - `src/gsuite_mcp/api_key_middleware.py` — Starlette auth middleware (bearer token or `?key=` query param); 404s OAuth discovery probes (`/.well-known/oauth-*`, `openid-configuration`) *before* the auth check so MCP clients don't mistake it for an OAuth server
 - `src/gsuite_mcp/oauth_server.py` — single-user OAuth 2.1 authorization server for the Claude connector (Google sign-in decides identity; only `josh@josh.is`; all codes/tokens are signed JWTs, no storage). Serves `/mcp-oauth`, `/.well-known/oauth-protected-resource/mcp-oauth`, `/.well-known/oauth-authorization-server/oauth`, `/oauth/{authorize,google/callback,token}`
-- `src/gsuite_mcp/server.py` — FastMCP server exposing 28 tools (refuses to start without `GSUITE_MCP_API_KEY`) plus one custom HTTP route, `GET /warmup` (see Key Constraints)
-- `tests/` — pytest suite mirroring the module split (519 tests)
+- `src/gsuite_mcp/transcripts_ops.py`: find_transcript over the `TRANSCRIPTS_FOLDER_ID` folder tree (filename dates, metadata only)
+- `src/gsuite_mcp/outreach_exclusion.py`: parses Exclusion_List_Outreach, checks draft recipients, fail-closed loader with a 2-minute cache, `ExclusionGate` that logs overrides
+- `src/gsuite_mcp/server.py` — FastMCP server exposing 32 tools (refuses to start without `GSUITE_MCP_API_KEY`) plus one custom HTTP route, `GET /warmup` (see Key Constraints)
+- `tests/` — pytest suite mirroring the module split (685 tests)
 - `docs/DEPLOYMENT.md` — deployment runbook (Cloud Run topology, Secret Manager layout, key rotation, smoke tests, client config)
 
 ## Tools
@@ -64,7 +66,7 @@ uv run python -m gsuite_mcp.auth_setup
 12. `format_document` — batch paragraph formatting: set_style, set_text_style (bold/italic/underline/strikethrough), set_list/clear_list (bullets via createParagraphBullets/deleteParagraphBullets — `preset` is any Docs BulletGlyphPreset, default `BULLET_DISC_CIRCLE_SQUARE`, `NUMBERED_DECIMAL_ALPHA_ROMAN` for ordered; optional `nesting_level` indents 36pt/level; `from_text`/`to_text` range form bullets a run of consecutive paragraphs inclusive), delete, delete_by_index, delete_empty_after, insert_paragraph (by index, inherits list formatting), insert_paragraph_after_match (by text match). Multi-match protection: >1 match fails unless `match_all: true`. `preview: true` for dry-run.
 13. `manage_comments` — list/create/reply/resolve on Drive comments
 14. `docx_suggest_edit` — tracked-change revision marks in .docx files
-15. `create_reply_draft` — thread-aware Gmail draft creation (draft only, human sends). **Always text/html** (2026-11-03): `content_type` defaults to `"html"` and is advisory; any body without HTML tags goes through `gmail_ops._html_body`, which unwraps hard-wrapped lines (a break after a 60+ char line becomes a space, after a shorter line `<br>`), turns blank-line paragraphs into `<p>` and `- `/`* `/`•` paragraphs into `<ul>`. Enforced server-side because caller rules to pass `html` failed twice (plain drafts rendered hard-wrapped mid-sentence).
+15. `create_reply_draft` — thread-aware Gmail draft creation (draft only, human sends). `in_reply_to_message_id` is optional (2026-12): the server anchors to the newest non-draft message from or to any `to` address, refuses `ANCHOR_MISMATCH` (override with `override_anchor=True`), `NO_MESSAGE_WITH_RECIPIENT` (lists participants), `MESSAGE_NOT_IN_THREAD`; sets the full References chain; returns `anchored_to`. Refuses em-dashes (`EM_DASH_IN_BODY`) and excluded recipients (see outreach exclusion under Key Constraints). **Always text/html** (2026-11-03): `content_type` defaults to `"html"` and is advisory; any body without HTML tags goes through `gmail_ops._html_body`, which unwraps hard-wrapped lines (a break after a 60+ char line becomes a space, after a shorter line `<br>`), turns blank-line paragraphs into `<p>` and `- `/`* `/`•` paragraphs into `<ul>`. Enforced server-side because caller rules to pass `html` failed twice (plain drafts rendered hard-wrapped mid-sentence).
 16. `gdoc_template_populate` — copy template → native Google Doc, replace placeholders. `post_styles` takes exactly the same operation schema as `format_document`'s `operations` (same actions, same matching rules, set_list included).
 17. `gdoc_suggest_edit` — export Google Doc as .docx, apply tracked change, re-upload as new .docx
 18. `trash_file` — move a file to Drive trash (reversible within 30 days)
@@ -78,6 +80,10 @@ uv run python -m gsuite_mcp.auth_setup
 26. `text_batch_replace` — atomic multi-edit version of `text_replace`: one download/upload for N sequential find/replace pairs (edit N sees edit N-1's result), all-or-nothing on any `expected_count` mismatch. Each edit accepts either `{find, replace}` or `{find_text, replace_text}` (gdoc_batch_replace's key names) as an alias.
 27. `text_read_range` — bounded line-range read of a plain-text Drive file, for building `text_replace`/`text_batch_replace` find strings without downloading the whole file.
 28. `update_file_metadata` — rename a file and/or move it between folders via a single Drive `files.update` call, preserving its file ID (unlike copy+trash). Guardrails: `NO_CHANGES_REQUESTED` if all three optional args are `None` (no API call made); `TRASHED_FILE`; `CANNOT_RENAME`/`CANNOT_MOVE` when `capabilities.canRename`/`capabilities.canMoveItemWithinDrive` is false; `NOT_A_PARENT` when `remove_parent_id` isn't currently a parent (returns actual `parents`). Returns `previous_name`/`previous_parents` for verification/reversal.
+29. `create_new_draft`: Gmail draft that starts a new thread. Same always-HTML conversion, em-dash refusal and outreach exclusion check as the reply tools.
+30. `update_reply_draft`: replace a reply draft's body keeping threadId, In-Reply-To, References, subject and recipients (the native `update_draft` strips them). Refuses `DRAFT_NOT_FOUND`, `NOT_A_REPLY_DRAFT`, `EM_DASH_IN_BODY`, excluded final recipients.
+31. `correspondence_status`: per address, newest message from them (checked against its whole thread), newest sent to them, every draft to them. 50 drafts per address per call with `truncated`/`next_cursor`; `scheduled_sends` always `"unknown"`; states that Spam and Trash are excluded.
+32. `find_transcript`: transcripts by filename date or range and/or keyword (name or full text), recursive over `TRANSCRIPTS_FOLDER_ID` across shared drives, drops "Notes by Gemini", metadata only.
 
 ## Environment Variables
 
@@ -96,6 +102,11 @@ Optional (OAuth door — all six or none; partial config refuses to start):
 - `OAUTH_CLAUDE_CLIENT_ID` / `OAUTH_CLAUDE_CLIENT_SECRET` — the one pre-registered client (Claude's connector)
 - `OAUTH_GOOGLE_RESPONSE_MODE` — `form_post` (default, keeps Google's code out of request URLs) or `query`
 
+Gmail rules enforcement:
+- `TRANSCRIPTS_FOLDER_ID`: root of the transcripts folder tree. Unset makes `find_transcript` return `TRANSCRIPTS_NOT_CONFIGURED`. Value in Claude Code memory.
+- `OUTREACH_EXCLUSION_FILE_ID`: Drive id of Exclusion_List_Outreach. If unset or unusable the server resolves the file by that exact name (exactly one match required), else every draft is refused. Value in Claude Code memory.
+- `OUTREACH_OVERRIDE_LOG_FILE_ID`: plain-text Drive file that gets one tab-separated line per exclusion override (UTC time, address, rule, draft id, reason). Unset makes every override refuse `OVERRIDE_LOG_NOT_CONFIGURED`.
+
 Optional:
 - `GSUITE_MCP_API_KEY` — shared secret for the bearer-token middleware (also accepts `GDRIVE_MCP_API_KEY` for backward compatibility)
 - `PORT` — HTTP port for the FastMCP server (default 8080)
@@ -104,6 +115,9 @@ Optional:
 - `BACKUP_FOLDER_ID` — Drive folder for auto-snapshots on confirmed blast-radius trips (defaults to same folder as file)
 
 ## Key Constraints
+
+- **The server never sends mail and never sends calendar invitations.** Drafts only; the owner sends. `gmail.compose` technically allows `messages.send`/`drafts.send` and Google has no drafts-only scope, so `tests/test_no_send_guard.py` fails if any module under `src/gsuite_mcp` calls `.send(` or passes `sendUpdates` of `all`/`externalOnly`.
+- **Outreach exclusion on every draft write** (`create_reply_draft`, `create_new_draft`, `update_reply_draft`): every To/Cc/Bcc is checked against Exclusion_List_Outreach. Refused (`OUTREACH_EXCLUDED`, naming address and rule) when in `Exclusion_Pending_Classification`, in a "block all" section without "allowlist mode" (severed; also matched by display name), in an "allowlist mode" block section and not on the Allowlist, or on an allowlist-only domain (anthropic.com and openai.com always, plus any in "Domain rules") and not on the Allowlist. Only the address that starts a list item counts, so addresses in notes are ignored. Fail-closed (`EXCLUSION_LIST_UNAVAILABLE`); cache 120s; a failed reload never reuses the old cache. Override only via `exclusion_override_reason`, logged to `OUTREACH_OVERRIDE_LOG_FILE_ID`; a new draft whose override cannot be logged is deleted. Whether someone at a personal address works at Anthropic or OpenAI is not checked here; that stays in the josh-email skill.
 
 - **A silent scheduled morning is NOT a problem with this service. Do not debug it here.**
   Established 2026-08-25, re-confirmed 2026-09-04. On every affected morning Cloud Run
