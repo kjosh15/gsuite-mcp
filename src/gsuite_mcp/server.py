@@ -1538,6 +1538,9 @@ async def create_reply_draft(
     - The body is always text/html; plain text is converted (paragraphs,
       unwrapped lines, bullet lists) so Gmail never shows hard wraps.
 
+    - A body or subject containing an em-dash (U+2014, or &mdash;) is refused
+      with EM_DASH_IN_BODY, listing line, column and excerpt. Never rewritten.
+
     Refusals: NO_MESSAGE_WITH_RECIPIENT (lists the thread's participants);
     ANCHOR_MISMATCH when ``in_reply_to_message_id`` is given and is not the
     resolved anchor (names the correct message; pass override_anchor=True to

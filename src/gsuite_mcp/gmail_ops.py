@@ -73,6 +73,47 @@ def _html_body(body: str, content_type: str) -> str:
     return "".join(parts)
 
 
+# U+2014 itself plus its HTML entity spellings.
+_EM_DASH_RE = re.compile(r"—|&mdash;|&#8212;|&#x2014;", re.IGNORECASE)
+
+
+def find_em_dashes(text: str) -> list[dict[str, Any]]:
+    """Return line, column (1-based) and a short excerpt for each em-dash."""
+    hits = []
+    for m in _EM_DASH_RE.finditer(text or ""):
+        line_start = text.rfind("\n", 0, m.start()) + 1
+        hits.append({
+            "line": text.count("\n", 0, m.start()) + 1,
+            "column": m.start() - line_start + 1,
+            "excerpt": text[max(0, m.start() - 20):m.end() + 20],
+        })
+    return hits
+
+
+def em_dash_refusal(body: str, subject: Optional[str]) -> Optional[dict[str, Any]]:
+    """EM_DASH_IN_BODY error for a draft's body or subject, or None if clean.
+
+    Refuses rather than rewrites: the replacement punctuation is a writing
+    decision for the caller.
+    """
+    occurrences = [
+        {"field": field, **hit}
+        for field, text in (("subject", subject or ""), ("body", body or ""))
+        for hit in find_em_dashes(text)
+    ]
+    if not occurrences:
+        return None
+    return {
+        "error": "EM_DASH_IN_BODY",
+        "retryable": False,
+        "occurrences": occurrences,
+        "message": (
+            "Drafts may not contain em-dashes (U+2014). Rewrite each listed "
+            "occurrence with other punctuation and call again."
+        ),
+    }
+
+
 _ANCHOR_HEADERS = ["From", "To", "Cc", "Date", "Message-ID", "References", "Subject"]
 
 
@@ -167,8 +208,12 @@ async def create_reply_draft(
     Returns:
         dict with draft_id, message_id, thread_id, in_reply_to, subject, to,
         anchored_to, confirmation; or an error dict
-        (NO_MESSAGE_WITH_RECIPIENT, ANCHOR_MISMATCH, MESSAGE_NOT_IN_THREAD).
+        (EM_DASH_IN_BODY, NO_MESSAGE_WITH_RECIPIENT, ANCHOR_MISMATCH,
+        MESSAGE_NOT_IN_THREAD).
     """
+    refusal = em_dash_refusal(body, subject)
+    if refusal:
+        return refusal
     thread = await asyncio.to_thread(
         lambda: gmail_service.users()
         .threads()
