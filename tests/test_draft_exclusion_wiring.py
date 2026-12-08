@@ -173,3 +173,13 @@ def test_tool_descriptions_state_the_exclusion_guarantee(tool_name):
     assert "{_EXCLUSION_DOC}" not in doc
     assert "OUTREACH_EXCLUDED" in doc
     assert "exclusion_override_reason" in doc
+
+
+@pytest.mark.parametrize("tool_name", [
+    "create_new_draft", "create_reply_draft", "update_reply_draft"])
+def test_tool_descriptions_require_telling_the_owner_and_no_self_override(tool_name):
+    import gsuite_mcp.server as server
+
+    doc = " ".join(getattr(server, tool_name).__doc__.split())
+    assert "tell the owner" in doc
+    assert "never override" in doc.lower()

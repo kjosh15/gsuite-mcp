@@ -181,3 +181,40 @@ def test_no_block_sections_fails_closed():
 def test_empty_document_fails_closed():
     with pytest.raises(ExclusionListError):
         parse_exclusion_list("")
+
+
+# ---- address variants reach the same mailbox ------------------------------
+
+VARIANT_DOC = """## Allowlist
+- ok@bigco.com: Ok
+## Exclusion_Pending_Classification
+- new@elsewhere.test
+## Severed (block all)
+- j.doe@gmail.com: J Doe
+- ivy@personal.test: Ivy
+"""
+
+
+@pytest.mark.parametrize("address", [
+    "ivy+news@personal.test",
+    "jdoe@gmail.com",
+    "J.D.O.E+x@gmail.com",
+    "jdoe@googlemail.com",
+])
+def test_variants_of_a_blocked_address_are_refused(address):
+    v = check_recipients(parse_exclusion_list(VARIANT_DOC), to=address)
+    assert [x["rule"] for x in v] == ["BLOCK_LIST"]
+    assert v[0]["address"] == address.lower()
+
+
+def test_plus_variant_of_pending_address_is_refused():
+    v = check_recipients(parse_exclusion_list(VARIANT_DOC), to="new+1@elsewhere.test")
+    assert [x["rule"] for x in v] == ["PENDING_CLASSIFICATION"]
+
+
+def test_plus_variant_of_allowlisted_address_on_domain_passes(lists):
+    assert check_recipients(lists, to="bo+x@bigco.com") == []
+
+
+def test_dots_are_significant_outside_gmail(lists):
+    assert _rules(check_recipients(lists, to="i.vy@personal.test")) == {}

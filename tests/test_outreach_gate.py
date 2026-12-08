@@ -35,6 +35,7 @@ class FakeDrive:
         self.by_name = by_name if by_name is not None else []
         self.downloads = 0
         self.uploads = {}
+        self.queries = []
 
     def files(self):
         return self
@@ -60,6 +61,7 @@ class FakeDrive:
 
     def list(self, q, fields=None, pageSize=None, supportsAllDrives=None,
              includeItemsFromAllDrives=None, corpora=None):
+        self.queries.append(q)
         return _Exec({"files": [{"id": i} for i in self.by_name]})
 
     def update(self, fileId, media_body=None, fields=None, supportsAllDrives=None):
@@ -96,12 +98,22 @@ async def test_loads_by_file_id():
 
 
 @pytest.mark.asyncio
-async def test_falls_back_to_name_when_id_fails(monkeypatch):
+async def test_set_id_that_fails_does_not_fall_back_to_name(monkeypatch):
     monkeypatch.setenv("OUTREACH_EXCLUSION_FILE_ID", "gone")
     drive = _drive()
     drive.by_name = [LIST_ID]
-    lists = await ox.load_exclusion_list(drive)
-    assert "amy@bigco.com" in lists.orbit_blocks
+    with pytest.raises(ox.ExclusionListError, match="gone"):
+        await ox.load_exclusion_list(drive)
+    assert drive.queries == []
+
+
+@pytest.mark.asyncio
+async def test_name_search_only_considers_files_the_account_owns(monkeypatch):
+    monkeypatch.delenv("OUTREACH_EXCLUSION_FILE_ID")
+    drive = _drive()
+    drive.by_name = [LIST_ID]
+    await ox.load_exclusion_list(drive)
+    assert "'me' in owners" in drive.queries[0]
 
 
 @pytest.mark.asyncio
@@ -115,7 +127,7 @@ async def test_resolves_by_name_when_id_unset(monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("matches", [[], ["a", "b"]])
 async def test_name_fallback_needs_exactly_one_match(monkeypatch, matches):
-    monkeypatch.setenv("OUTREACH_EXCLUSION_FILE_ID", "gone")
+    monkeypatch.delenv("OUTREACH_EXCLUSION_FILE_ID")
     drive = _drive()
     drive.by_name = matches
     with pytest.raises(ox.ExclusionListError, match="name"):
@@ -269,3 +281,22 @@ async def test_log_must_be_a_text_file():
     assert await gate.check("amy@bigco.com", None, None) is None
     err = await gate.record_override("d1")
     assert err["error"] == "OVERRIDE_LOG_FAILED"
+
+
+@pytest.mark.asyncio
+async def test_unparseable_recipient_cannot_be_overridden():
+    gate = ox.ExclusionGate(_drive(), override_reason="owner said")
+    err = await gate.check("amy@bigco.com\tfake\nline", None, None)
+    assert err["error"] == "OUTREACH_EXCLUDED"
+    assert "UNPARSEABLE_RECIPIENT" in err["message"]
+
+
+@pytest.mark.asyncio
+async def test_logged_fields_cannot_add_lines_or_columns():
+    drive = _drive()
+    gate = ox.ExclusionGate(drive, override_reason="ok")
+    assert await gate.check("amy@bigco.com", None, None) is None
+    assert await gate.record_override("d1\n2026-01-01\tfake\tline") is None
+    lines = drive.uploads[LOG_ID].decode().splitlines()
+    assert len(lines) == 2
+    assert lines[1].count("\t") == 4

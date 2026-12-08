@@ -16,6 +16,9 @@ Sections are found by their "## " headings:
 - "Domain rules": "`domain`: ALLOWLIST mode" lines. anthropic.com and
   openai.com are always in allowlist mode, whatever the file says.
 
+Addresses are compared in canonical form (see ``canonical_address``), so a
+"+tag" or, for Gmail, a dot or googlemail.com cannot slip past a listing.
+
 In block lists and the Allowlist only the address that starts a list item
 counts, so an address mentioned in a note is never treated as listed.
 
@@ -78,6 +81,18 @@ def _sections(text: str) -> list[tuple[str, list[str]]]:
     return out
 
 
+def canonical_address(address: str) -> str:
+    """The mailbox an address delivers to: lowercased, "+tag" dropped, and
+    for Gmail dots dropped and googlemail.com read as gmail.com."""
+    local, _, host = address.strip().lower().rpartition("@")
+    local = local.split("+", 1)[0]
+    if host == "googlemail.com":
+        host = "gmail.com"
+    if host == "gmail.com":
+        local = local.replace(".", "")
+    return f"{local}@{host}"
+
+
 def _norm_name(name: str) -> str:
     return " ".join(name.split()).casefold()
 
@@ -93,11 +108,11 @@ def parse_exclusion_list(text: str) -> ExclusionList:
             for line in lines:
                 m = _LEADING_EMAIL_RE.match(line.strip())
                 if m:
-                    lists.allowlist.add(m.group(1).lower())
+                    lists.allowlist.add(canonical_address(m.group(1)))
         elif "exclusion_pending_classification" in h:
             seen_pending = True
             for line in lines:
-                lists.pending |= {e.lower() for e in _EMAIL_RE.findall(line)}
+                lists.pending |= {canonical_address(e) for e in _EMAIL_RE.findall(line)}
         elif "block all" in h:
             seen_block = True
             orbit = "allowlist mode" in h
@@ -106,7 +121,7 @@ def parse_exclusion_list(text: str) -> ExclusionList:
                 item = line.strip()
                 m = _LEADING_EMAIL_RE.match(item)
                 if m:
-                    target[m.group(1).lower()] = heading
+                    target[canonical_address(m.group(1))] = heading
                 elif not orbit and item.startswith("- "):
                     n = _NAME_ITEM_RE.match(item)
                     if n:
@@ -146,21 +161,22 @@ def _violation(address: str, field_name: str, rule: str, detail: str) -> dict[st
 
 
 def _check_one(lists: ExclusionList, name: str, addr: str, fld: str):
-    if addr in lists.pending:
+    key = canonical_address(addr)
+    if key in lists.pending:
         return _violation(addr, fld, "PENDING_CLASSIFICATION",
                           "Listed in Exclusion_Pending_Classification.")
-    if addr in lists.absolute_blocks:
+    if key in lists.absolute_blocks:
         return _violation(addr, fld, "BLOCK_LIST",
-                          f"Listed under '{lists.absolute_blocks[addr]}'.")
+                          f"Listed under '{lists.absolute_blocks[key]}'.")
     if name and _norm_name(name) in lists.severed_names:
         return _violation(addr, fld, "SEVERED_NAME",
                           f"Display name '{name}' is listed under "
                           f"'{lists.severed_names[_norm_name(name)]}'.")
-    if addr in lists.allowlist:
+    if key in lists.allowlist:
         return None
-    if addr in lists.orbit_blocks:
+    if key in lists.orbit_blocks:
         return _violation(addr, fld, "BLOCK_LIST",
-                          f"Listed under '{lists.orbit_blocks[addr]}' and not "
+                          f"Listed under '{lists.orbit_blocks[key]}' and not "
                           "on the Allowlist.")
     domain = _domain_rule(addr, lists.allowlist_domains)
     if domain:
@@ -213,22 +229,32 @@ async def _call(request_fn):
 
 
 async def _resolve_list_file(drive) -> dict:
-    """Metadata of the list file: by OUTREACH_EXCLUSION_FILE_ID, else by name."""
+    """Metadata of the list file.
+
+    With OUTREACH_EXCLUSION_FILE_ID set, only that file is used: if it cannot
+    be opened the draft is refused rather than trusting a file found by name,
+    which anyone could share into the account. Unset, the file is found by
+    exact name among files the account owns.
+    """
     file_id = os.environ.get("OUTREACH_EXCLUSION_FILE_ID", "").strip()
-    id_problem = "OUTREACH_EXCLUSION_FILE_ID is not set"
     if file_id:
         try:
             meta = await _call(lambda: drive.files().get(
                 fileId=file_id, fields="id,name,mimeType,trashed",
                 supportsAllDrives=True))
-            if not meta.get("trashed"):
-                return meta
-            id_problem = f"file {file_id} is in the trash"
         except HttpError as exc:
-            id_problem = f"file {file_id} could not be opened ({exc})"
+            raise ExclusionListError(
+                f"OUTREACH_EXCLUSION_FILE_ID file {file_id} could not be opened "
+                f"({exc}).") from exc
+        if meta.get("trashed"):
+            raise ExclusionListError(
+                f"OUTREACH_EXCLUSION_FILE_ID file {file_id} is in the trash.")
+        return meta
+    id_problem = "OUTREACH_EXCLUSION_FILE_ID is not set"
     try:
         found = await _call(lambda: drive.files().list(
-            q=f"name = '{EXCLUSION_LIST_NAME}' and trashed = false",
+            q=(f"name = '{EXCLUSION_LIST_NAME}' and 'me' in owners "
+               "and trashed = false"),
             fields="files(id)", pageSize=10, corpora="allDrives",
             supportsAllDrives=True, includeItemsFromAllDrives=True))
     except HttpError as exc:
@@ -237,7 +263,8 @@ async def _resolve_list_file(drive) -> dict:
     files = found.get("files", [])
     if len(files) != 1:
         raise ExclusionListError(
-            f"{id_problem}, and the search by name '{EXCLUSION_LIST_NAME}' found "
+            f"{id_problem}, and the search by name '{EXCLUSION_LIST_NAME}' among "
+            f"files the account owns found "
             f"{len(files)} files instead of exactly one."
         )
     return await _call(lambda: drive.files().get(
@@ -311,7 +338,8 @@ class ExclusionGate:
         violations = check_recipients(lists, to=to, cc=cc, bcc=bcc)
         if not violations:
             return None
-        if not self.reason:
+        unoverridable = any(v["rule"] == "UNPARSEABLE_RECIPIENT" for v in violations)
+        if not self.reason or unoverridable:
             listed = "; ".join(
                 f"{v['address']} ({v['field']}): {v['rule']}. {v['detail']}"
                 for v in violations
@@ -321,10 +349,12 @@ class ExclusionGate:
                 "retryable": False,
                 "violations": violations,
                 "message": (
-                    f"Draft refused by {EXCLUSION_LIST_NAME}: {listed} Only the "
-                    "owner can approve an exception; if they have, call again "
+                    f"Draft refused by {EXCLUSION_LIST_NAME}: {listed} Tell the "
+                    "owner the address and rule. Only the owner can approve an "
+                    "exception; if they have, in this conversation, call again "
                     "with exclusion_override_reason stating their reason. "
-                    "Overrides are logged."
+                    "Overrides are logged. An unparseable recipient can never "
+                    "be overridden; fix the address."
                 ),
             }
         if not os.environ.get("OUTREACH_OVERRIDE_LOG_FILE_ID", "").strip():
@@ -346,7 +376,8 @@ class ExclusionGate:
         log_id = os.environ.get("OUTREACH_OVERRIDE_LOG_FILE_ID", "").strip()
         stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
         lines = "".join(
-            f"{stamp}\t{v['address']}\t{v['rule']}\t{draft_id}\t{self.reason}\n"
+            "\t".join(_one_line(str(x)) for x in (
+                stamp, v["address"], v["rule"], draft_id, self.reason)) + "\n"
             for v in self._overridden
         )
         try:

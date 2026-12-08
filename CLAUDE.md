@@ -47,7 +47,7 @@ uv run python -m gsuite_mcp.auth_setup
 - `src/gsuite_mcp/transcripts_ops.py`: find_transcript over the `TRANSCRIPTS_FOLDER_ID` folder tree (filename dates, metadata only)
 - `src/gsuite_mcp/outreach_exclusion.py`: parses Exclusion_List_Outreach, checks draft recipients, fail-closed loader with a 2-minute cache, `ExclusionGate` that logs overrides
 - `src/gsuite_mcp/server.py`: FastMCP server exposing 32 tools (refuses to start without `GSUITE_MCP_API_KEY`) plus one custom HTTP route, `GET /warmup` (see Key Constraints)
-- `tests/`: pytest suite mirroring the module split (685 tests)
+- `tests/`: pytest suite mirroring the module split (698 tests)
 - `docs/DEPLOYMENT.md` — deployment runbook (Cloud Run topology, Secret Manager layout, key rotation, smoke tests, client config)
 
 ## Tools
@@ -104,7 +104,7 @@ Optional (OAuth door — all six or none; partial config refuses to start):
 
 Gmail rules enforcement:
 - `TRANSCRIPTS_FOLDER_ID`: root of the transcripts folder tree. Unset makes `find_transcript` return `TRANSCRIPTS_NOT_CONFIGURED`. Value in Claude Code memory.
-- `OUTREACH_EXCLUSION_FILE_ID`: Drive id of Exclusion_List_Outreach. If unset or unusable the server resolves the file by that exact name (exactly one match required), else every draft is refused. Value in Claude Code memory.
+- `OUTREACH_EXCLUSION_FILE_ID`: Drive id of Exclusion_List_Outreach. If set but unusable every draft is refused (no name fallback, so a file shared in by someone else can never be used). If unset the server resolves the file by that exact name among files the account owns (exactly one match required), else every draft is refused. Value in Claude Code memory.
 - `OUTREACH_OVERRIDE_LOG_FILE_ID`: plain-text Drive file that gets one tab-separated line per exclusion override (UTC time, address, rule, draft id, reason). Unset makes every override refuse `OVERRIDE_LOG_NOT_CONFIGURED`.
 
 Optional:
@@ -117,7 +117,7 @@ Optional:
 ## Key Constraints
 
 - **The server never sends mail and never sends calendar invitations.** Drafts only; the owner sends. `gmail.compose` technically allows `messages.send`/`drafts.send` and Google has no drafts-only scope, so `tests/test_no_send_guard.py` fails if any module under `src/gsuite_mcp` calls `.send(` or passes `sendUpdates` of `all`/`externalOnly`.
-- **Outreach exclusion on every draft write** (`create_reply_draft`, `create_new_draft`, `update_reply_draft`): every To/Cc/Bcc is checked against Exclusion_List_Outreach. Refused (`OUTREACH_EXCLUDED`, naming address and rule) when in `Exclusion_Pending_Classification`, in a "block all" section without "allowlist mode" (severed; also matched by display name), in an "allowlist mode" block section and not on the Allowlist, or on an allowlist-only domain (anthropic.com and openai.com always, plus any in "Domain rules") and not on the Allowlist. Only the address that starts a list item counts, so addresses in notes are ignored. Fail-closed (`EXCLUSION_LIST_UNAVAILABLE`); cache 120s; a failed reload never reuses the old cache. Override only via `exclusion_override_reason`, logged to `OUTREACH_OVERRIDE_LOG_FILE_ID`; a new draft whose override cannot be logged is deleted. Whether someone at a personal address works at Anthropic or OpenAI is not checked here; that stays in the josh-email skill.
+- **Outreach exclusion on every draft write** (`create_reply_draft`, `create_new_draft`, `update_reply_draft`): every To/Cc/Bcc is checked against Exclusion_List_Outreach. Refused (`OUTREACH_EXCLUDED`, naming address and rule) when in `Exclusion_Pending_Classification`, in a "block all" section without "allowlist mode" (severed; also matched by display name), in an "allowlist mode" block section and not on the Allowlist, or on an allowlist-only domain (anthropic.com and openai.com always, plus any in "Domain rules") and not on the Allowlist. Only the address that starts a list item counts, so addresses in notes are ignored. Addresses are compared canonically ("+tag" dropped; for Gmail, dots dropped and googlemail.com read as gmail.com). The tool descriptions tell the session to report every refusal to the owner and never to override unless the owner approved it in that conversation; scheduled runs must never override. Fail-closed (`EXCLUSION_LIST_UNAVAILABLE`); cache 120s; a failed reload never reuses the old cache. Override only via `exclusion_override_reason` (never for `UNPARSEABLE_RECIPIENT`), logged with tabs and line breaks stripped from every field to `OUTREACH_OVERRIDE_LOG_FILE_ID`; a new draft whose override cannot be logged is deleted. Whether someone at a personal address works at Anthropic or OpenAI is not checked here; that stays in the josh-email skill.
 
 - **A silent scheduled morning is NOT a problem with this service. Do not debug it here.**
   Established 2026-08-25, re-confirmed 2026-09-04. On every affected morning Cloud Run

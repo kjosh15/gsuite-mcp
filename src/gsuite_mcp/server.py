@@ -1526,8 +1526,11 @@ _EXCLUSION_DOC = """
     the list cannot be read or parsed the draft is refused with
     EXCLUSION_LIST_UNAVAILABLE (fail closed). The server does NOT judge
     whether someone at a personal address works at Anthropic or OpenAI; that
-    check stays with you. Only the owner can approve an exception: then pass
-    exclusion_override_reason with their reason. Every override is logged
+    check stays with you. On a refusal, tell the owner the address and rule
+    verbatim. Only the owner can approve an exception: pass
+    exclusion_override_reason with their reason only after they approved it
+    in this conversation. Never override on your own judgment, and a
+    scheduled or unattended run must never override; report the refusal. Every override is logged
     (date, address, rule, draft id, reason) and the response carries
     ``exclusion_override``; if it cannot be logged, nothing is kept
     (OVERRIDE_LOG_NOT_CONFIGURED or OVERRIDE_LOG_FAILED).
