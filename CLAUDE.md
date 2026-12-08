@@ -42,12 +42,12 @@ uv run python -m gsuite_mcp.auth_setup
 - `src/gsuite_mcp/text_ops.py` — plain-text Drive file editing (matching, UTF-8/line-ending handling, guarded read-match-write core shared by text_replace/text_batch_replace, bounded read_range)
 - `src/gsuite_mcp/gmail_quotes.py` — quoted-history stripping + html-to-text (pure functions)
 - `src/gsuite_mcp/retry.py` — retry helper with exponential backoff for transient Google API errors (5xx, 429)
-- `src/gsuite_mcp/api_key_middleware.py` — Starlette auth middleware (bearer token or `?key=` query param); 404s OAuth discovery probes (`/.well-known/oauth-*`, `openid-configuration`) *before* the auth check so MCP clients don't mistake it for an OAuth server
+- `src/gsuite_mcp/auth_middleware.py`: Starlette auth middleware. Public sign-in endpoints pass; `/mcp-oauth` needs an OAuth access token from `oauth_server`; every other path (including the removed `/mcp` key door) returns 404
 - `src/gsuite_mcp/oauth_server.py` — single-user OAuth 2.1 authorization server for the Claude connector (Google sign-in decides identity; only `josh@josh.is`; all codes/tokens are signed JWTs, no storage). Serves `/mcp-oauth`, `/.well-known/oauth-protected-resource/mcp-oauth`, `/.well-known/oauth-authorization-server/oauth`, `/oauth/{authorize,google/callback,token}`
 - `src/gsuite_mcp/transcripts_ops.py`: find_transcript over the `TRANSCRIPTS_FOLDER_ID` folder tree (filename dates, metadata only)
 - `src/gsuite_mcp/outreach_exclusion.py`: parses Exclusion_List_Outreach, checks draft recipients, fail-closed loader with a 2-minute cache, `ExclusionGate` that logs overrides
-- `src/gsuite_mcp/server.py`: FastMCP server exposing 32 tools (refuses to start without `GSUITE_MCP_API_KEY`) plus one custom HTTP route, `GET /warmup` (see Key Constraints)
-- `tests/`: pytest suite mirroring the module split (698 tests)
+- `src/gsuite_mcp/server.py`: FastMCP server exposing 32 tools at `/mcp-oauth` only (refuses to start without the OAuth env vars)
+- `tests/`: pytest suite mirroring the module split (690 tests)
 - `docs/DEPLOYMENT.md` — deployment runbook (Cloud Run topology, Secret Manager layout, key rotation, smoke tests, client config)
 
 ## Tools
@@ -95,7 +95,7 @@ Required:
 Required for `gdoc_batch_replace`:
 - `GDOC_REVIEW_DOC_IDS` — comma-separated file IDs for hand-review docs. `gdoc_batch_replace` **fails-closed** if this is unset or empty (returns `DENYLIST_NOT_CONFIGURED`). Docs in the list are refused unless `allow_review_docs=True`.
 
-Optional (OAuth door — all six or none; partial config refuses to start):
+Required (OAuth, the only way in; missing or partial config refuses to start):
 - `OAUTH_PUBLIC_BASE_URL` — public origin, e.g. `https://gdrive-mcp-1055579418514.us-central1.run.app`
 - `OAUTH_GOOGLE_CLIENT_ID` / `OAUTH_GOOGLE_CLIENT_SECRET` — Google **Web** OAuth client used only for sign-in
 - `OAUTH_SIGNING_KEY` — HS256 key for every code/token (≥32 chars); rotating it signs every client out
@@ -108,7 +108,6 @@ Gmail rules enforcement:
 - `OUTREACH_OVERRIDE_LOG_FILE_ID`: plain-text Drive file that gets one tab-separated line per exclusion override (UTC time, address, rule, draft id, reason). Unset makes every override refuse `OVERRIDE_LOG_NOT_CONFIGURED`.
 
 Optional:
-- `GSUITE_MCP_API_KEY` — shared secret for the bearer-token middleware (also accepts `GDRIVE_MCP_API_KEY` for backward compatibility)
 - `PORT` — HTTP port for the FastMCP server (default 8080)
 - `BLAST_RADIUS_MIN_DELTA` — min chars difference to trigger blast-radius guard (default 200)
 - `BLAST_RADIUS_MAX_RATIO` — min deletion/insertion ratio to trigger blast-radius guard (default 2)
@@ -135,10 +134,12 @@ Optional:
   To falsify this: find an affected morning where Cloud Run logs a request that errored or
   timed out. None has been found. Roughly a month of local debugging here preceded the one
   web search that found the defect already documented.
+  (Note 2026-12-08: the warm-up evidence above describes the setup at the time. Since
+  then the keepwarm job was paused (2026-09-29), the `gdrive-mcp-warmup` job deleted
+  (2026-11-14), min-instances is 0, and the `/warmup` route was removed with the key door.
+  The conclusion stands: Cloud Run still logged no request on those mornings.)
 
-- `GET /warmup` pre-warms `auth._cached_credentials` (a process-global OAuth token, refreshed via a real network call to Google's token endpoint on first use — see `auth.get_credentials()`) without making any Drive/Docs/Gmail API call. Still gated by `APIKeyMiddleware` like every other path. Added because the Cloud Run `gdrive-mcp-keepwarm` Scheduler job (pings `/` every 5m) keeps the container process warm but never calls an authenticated tool, so it never exercises the OAuth-refresh path — the first real tool call on a given process still pays that cost. A second Scheduler job hits `/warmup` shortly before the earliest scheduled caller (daily-briefing at 03:05 UTC) so that cost is paid ahead of time instead of during the real call.
-- Two doors (phase 1 of the OAuth migration, 2026-11): `/mcp` takes the legacy API key; `/mcp-oauth` takes only OAuth access tokens from `oauth_server` and never the key. The OAuth discovery documents live **only** at the path-suffixed URLs above, so the legacy door's probes below still 404. Legacy door detail:
-- Legacy `/mcp` auth is API-key only (bearer or `?key=`). The middleware returns **404** for OAuth discovery paths (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`, `/.well-known/openid-configuration`) *before* the key check — a `401` there makes claude.ai attempt OAuth Dynamic Client Registration, which fails ("Couldn't register with the sign-in service") and repeatedly drops the connector. The 404 lets the client fall back to the `?key=` URL.
+- One door (phase 2 of the OAuth migration, 2026-12): `/mcp-oauth` takes only OAuth access tokens from `oauth_server`, for `josh@josh.is` only. The legacy `/mcp` door with `?key=` was removed because Cloud Run request logs recorded the key in plain text; `/mcp` and every other non-public path now return 404. The OAuth discovery documents live only at the path-suffixed URLs (`/.well-known/oauth-protected-resource/mcp-oauth`, `/.well-known/oauth-authorization-server/oauth`); the bare discovery paths 404.
 - No database, no state, no LLM calls
 - `upload_file_start`/`upload_file_chunk`/`upload_file_finish` are a deliberate, scoped exception to "no database, no state": chunked-upload sessions live only in process memory plus a per-session temp file, with a 30-minute TTL. They do not survive a Cloud Run instance restart or a scale event that routes a later call to a different instance — that surfaces as a loud `UPLOAD_NOT_FOUND`, never silent data loss. Added because the server has no shared filesystem with any caller (confirmed HTTP-only transport, see `server.py:main()`), so a `source_path`-style parameter cannot work here; large `content_base64` payloads must instead be split across multiple tool calls.
 - `search_threads`-style thread search and Gmail mailbox defaults are **out of scope for this repo** — this codebase has no `search_threads` tool and no Gmail-search-with-mailbox-default tool. Those behaviors belong to the separate built-in Gmail connector, not `gsuite-mcp`.

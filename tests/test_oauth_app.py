@@ -1,8 +1,9 @@
 """End-to-end auth tests against the real app built by server.build_app.
 
-Phase 1 runs two doors side by side:
-- /mcp       : legacy API key (header or ?key=), unchanged, discovery 404s kept
-- /mcp-oauth : OAuth bearer tokens issued by oauth_server, josh@josh.is only
+Only one door: /mcp-oauth, which takes OAuth bearer tokens issued by
+oauth_server for josh@josh.is only. The legacy API-key door at /mcp was
+removed in phase 2 of the OAuth migration; every path that is not the
+OAuth door or a public sign-in endpoint returns 404.
 """
 
 import json
@@ -13,7 +14,6 @@ from starlette.testclient import TestClient
 
 from tests.test_oauth_server import BASE, _cfg
 
-# Also update the smoke-test count in scripts/deploy.sh when this changes.
 EXPECTED_TOOL_COUNT = 32
 
 API_KEY = "legacy-key-123"
@@ -38,7 +38,7 @@ def app_client():
     from gsuite_mcp.server import build_app
 
     cfg = _cfg()
-    app = build_app(api_key=API_KEY, oauth=cfg)
+    app = build_app(oauth=cfg)
     with TestClient(app, follow_redirects=False) as client:
         yield client, cfg
 
@@ -134,50 +134,82 @@ def test_oauth_public_endpoints_need_no_credential(app_client):
     assert client.get("/.well-known/oauth-authorization-server/oauth").status_code == 200
 
 
-# --- Old door: /mcp (must behave exactly as before) -------------------------
+# --- Legacy door removed --------------------------------------------------
 
 
-def test_legacy_door_still_works_with_query_key(app_client):
+def test_legacy_door_rejects_query_key(app_client):
     client, _ = app_client
     r = client.post(f"/mcp?key={API_KEY}", json=TOOLS_LIST, headers=MCP_HEADERS)
-    assert r.status_code == 200, r.text
-    assert len(_rpc_result(r)["tools"]) == EXPECTED_TOOL_COUNT
+    assert r.status_code == 404
 
 
-def test_legacy_door_still_works_with_bearer_key(app_client):
+def test_legacy_door_rejects_bearer_key(app_client):
     client, _ = app_client
     r = client.post(
         "/mcp", json=TOOLS_LIST, headers={**MCP_HEADERS, "authorization": f"Bearer {API_KEY}"}
     )
-    assert r.status_code == 200
+    assert r.status_code == 404
 
 
-def test_legacy_door_without_key_is_plain_401_with_no_oauth_pointer(app_client):
-    client, _ = app_client
-    r = client.post("/mcp", json=TOOLS_LIST, headers=MCP_HEADERS)
-    assert r.status_code == 401
-    assert "www-authenticate" not in r.headers
+def test_legacy_door_rejects_even_a_valid_oauth_token(app_client):
+    client, cfg = app_client
+    r = client.post(
+        "/mcp",
+        json=TOOLS_LIST,
+        headers={**MCP_HEADERS, "authorization": f"Bearer {_access_token(cfg)}"},
+    )
+    assert r.status_code == 404
 
 
 @pytest.mark.parametrize(
     "path",
     [
+        "/",
+        "/warmup",
         "/.well-known/oauth-protected-resource",
         "/.well-known/oauth-protected-resource/mcp",
         "/.well-known/oauth-authorization-server",
         "/.well-known/openid-configuration",
     ],
 )
-def test_legacy_discovery_probes_still_404(app_client, path):
+def test_every_other_path_404s_without_credential(app_client, path):
     client, _ = app_client
     assert client.get(path).status_code == 404
 
 
-def test_build_app_without_oauth_is_legacy_only():
+def test_build_app_requires_oauth_config():
     from gsuite_mcp.server import build_app
 
-    app = build_app(api_key=API_KEY, oauth=None)
-    with TestClient(app) as client:
-        assert client.get("/.well-known/oauth-authorization-server/oauth").status_code == 404
-        r = client.post(f"/mcp?key={API_KEY}", json=TOOLS_LIST, headers=MCP_HEADERS)
-        assert r.status_code == 200
+    with pytest.raises(ValueError):
+        build_app(oauth=None)
+
+
+# --- Startup ----------------------------------------------------------------
+
+
+def _clear_env(monkeypatch):
+    from gsuite_mcp.oauth_server import OAuthConfig
+
+    for name in [*OAuthConfig.ENV_VARS, "GSUITE_MCP_API_KEY", "GDRIVE_MCP_API_KEY"]:
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_main_starts_with_oauth_config_and_no_api_key(monkeypatch):
+    from gsuite_mcp import server
+    from gsuite_mcp.oauth_server import OAuthConfig
+
+    _clear_env(monkeypatch)
+    monkeypatch.setattr(OAuthConfig, "from_env", classmethod(lambda cls: _cfg()))
+    with patch("uvicorn.run") as run:
+        server.main()
+    run.assert_called_once()
+
+
+def test_main_refuses_to_start_without_oauth_config(monkeypatch):
+    from gsuite_mcp import server
+
+    _clear_env(monkeypatch)
+    monkeypatch.setenv("GSUITE_MCP_API_KEY", API_KEY)
+    with patch("uvicorn.run") as run, pytest.raises(SystemExit):
+        server.main()
+    run.assert_not_called()

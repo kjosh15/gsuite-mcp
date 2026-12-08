@@ -11,8 +11,6 @@ from typing import Any, Optional
 
 from fastmcp import FastMCP
 from googleapiclient.errors import HttpError
-from starlette.requests import Request
-from starlette.responses import JSONResponse, Response
 
 from gsuite_mcp import (
     auth,
@@ -28,7 +26,7 @@ from gsuite_mcp import (
     upload_session,
 )
 from gsuite_mcp.retry import TRANSIENT_CODES
-from gsuite_mcp.api_key_middleware import APIKeyMiddleware
+from gsuite_mcp.auth_middleware import OAuthMiddleware
 from gsuite_mcp import oauth_server
 
 mcp = FastMCP("gsuite-mcp")
@@ -1972,40 +1970,29 @@ async def read_document(
     return result
 
 
-@mcp.custom_route("/warmup", methods=["GET"])
-async def warmup(request: Request) -> Response:
-    """Pre-warm the cached OAuth credentials (see auth._cached_credentials).
+def build_app(oauth: "oauth_server.OAuthConfig"):
+    """Build the HTTP app: the MCP endpoint is served only at /mcp-oauth.
 
-    Does nothing else — no Drive/Docs/Gmail API call — so a scheduled ping
-    here stays cheap while still paying the one-time token-refresh cost
-    ahead of the first real tool call on a fresh process.
-    """
-    auth.get_credentials()
-    return JSONResponse({"status": "warm"})
-
-
-def build_app(api_key: str, oauth: Optional["oauth_server.OAuthConfig"] = None):
-    """Build the HTTP app: legacy-key door at /mcp, OAuth door at /mcp-oauth.
-
-    The OAuth door serves the same MCP endpoint as /mcp; only how the caller
-    proves who they are differs (see APIKeyMiddleware and oauth_server).
+    FastMCP mounts its endpoint at /mcp; that route is copied to /mcp-oauth
+    and OAuthMiddleware 404s /mcp itself, so the old door cannot be reached.
     """
     from starlette.routing import Route
 
+    if oauth is None:
+        raise ValueError("OAuth config is required; there is no other way in.")
     app = mcp.http_app(stateless_http=True)
-    if oauth is not None:
-        mcp_route = next(
-            r for r in app.router.routes if getattr(r, "path", None) == "/mcp"
+    mcp_route = next(
+        r for r in app.router.routes if getattr(r, "path", None) == "/mcp"
+    )
+    app.router.routes.append(
+        Route(
+            oauth_server.MCP_PATH,
+            endpoint=mcp_route.endpoint,
+            methods=list(mcp_route.methods or ["POST", "DELETE"]),
         )
-        app.router.routes.append(
-            Route(
-                oauth_server.MCP_PATH,
-                endpoint=mcp_route.endpoint,
-                methods=list(mcp_route.methods or ["POST", "DELETE"]),
-            )
-        )
-        app.router.routes.extend(oauth_server.build_oauth_routes(oauth))
-    app.add_middleware(APIKeyMiddleware, api_key=api_key, oauth=oauth)
+    )
+    app.router.routes.extend(oauth_server.build_oauth_routes(oauth))
+    app.add_middleware(OAuthMiddleware, oauth=oauth)
     return app
 
 
@@ -2016,27 +2003,22 @@ def main() -> None:
         stream=sys.stderr,
         force=True,
     )
-    api_key = os.environ.get("GSUITE_MCP_API_KEY") or os.environ.get(
-        "GDRIVE_MCP_API_KEY"
-    )
-    if not api_key:
-        print(
-            "ERROR: GSUITE_MCP_API_KEY (or GDRIVE_MCP_API_KEY) environment "
-            "variable is required. Refusing to start an unauthenticated "
-            "MCP server.",
-            file=sys.stderr,
-        )
-        sys.exit(1)
-
     try:
         oauth = oauth_server.OAuthConfig.from_env()
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         sys.exit(1)
+    if oauth is None:
+        print(
+            "ERROR: OAuth is not configured (see OAuthConfig.ENV_VARS). "
+            "Refusing to start an unauthenticated MCP server.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
     import uvicorn
 
-    app = build_app(api_key=api_key, oauth=oauth)
+    app = build_app(oauth=oauth)
     port = int(os.environ.get("PORT", "8080"))
     uvicorn.run(app, host="0.0.0.0", port=port)
 
