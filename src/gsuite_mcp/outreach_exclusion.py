@@ -17,7 +17,8 @@ Sections are found by their "## " headings:
   openai.com are always in allowlist mode, whatever the file says.
 
 Addresses are compared in canonical form (see ``canonical_address``), so a
-"+tag" or, for Gmail, a dot or googlemail.com cannot slip past a listing.
+"+tag" or, for Gmail, a dot or googlemail.com cannot slip past a block.
+The Allowlist is the exception: it matches only the exact listed address.
 
 In block lists and the Allowlist only the address that starts a list item
 counts, so an address mentioned in a note is never treated as listed.
@@ -108,7 +109,7 @@ def parse_exclusion_list(text: str) -> ExclusionList:
             for line in lines:
                 m = _LEADING_EMAIL_RE.match(line.strip())
                 if m:
-                    lists.allowlist.add(canonical_address(m.group(1)))
+                    lists.allowlist.add(m.group(1).lower())
         elif "exclusion_pending_classification" in h:
             seen_pending = True
             for line in lines:
@@ -172,7 +173,8 @@ def _check_one(lists: ExclusionList, name: str, addr: str, fld: str):
         return _violation(addr, fld, "SEVERED_NAME",
                           f"Display name '{name}' is listed under "
                           f"'{lists.severed_names[_norm_name(name)]}'.")
-    if key in lists.allowlist:
+    # Exact match only: canonical forms widen blocks, never the exception.
+    if addr in lists.allowlist:
         return None
     if key in lists.orbit_blocks:
         return _violation(addr, fld, "BLOCK_LIST",

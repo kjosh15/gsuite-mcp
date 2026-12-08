@@ -212,8 +212,10 @@ def test_plus_variant_of_pending_address_is_refused():
     assert [x["rule"] for x in v] == ["PENDING_CLASSIFICATION"]
 
 
-def test_plus_variant_of_allowlisted_address_on_domain_passes(lists):
-    assert check_recipients(lists, to="bo+x@bigco.com") == []
+def test_allowlist_matches_only_the_exact_listed_address(lists):
+    assert check_recipients(lists, to="Bo@BigCo.com") == []
+    assert _rules(check_recipients(lists, to="bo+x@bigco.com")) == {
+        "bo+x@bigco.com": "BLOCK_LIST"}
 
 
 def test_dots_are_significant_outside_gmail(lists):
