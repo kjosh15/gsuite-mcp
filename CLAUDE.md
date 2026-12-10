@@ -2,11 +2,11 @@
 
 ## Current work (read first)
 
-Two planned pieces of work, in this order:
-1. `docs/plans/2026-11-16-oauth-migration-phase2.md`: finish the OAuth migration. It is paused at phase 1. Ask the owner for a yes before every deploy, rotation or deletion.
-2. `docs/plans/2026-11-16-gmail-rules-enforcement.md`: enforce the owner's email rules in code. Items 0 to 5, the new-thread draft tool and the outreach exclusion gate are built on branch `feat/gmail-rules-enforcement` (2026-12-07), not merged or deployed. Deploy after item 1 is finished. Calendar guest protection (item B of the 2026-12 brief) is not built: it needs a new OAuth consent.
+Both planned pieces of work are deployed and merged to main (PR #1, 2026-12-10):
+1. `docs/plans/2026-11-16-oauth-migration-phase2.md`: OAuth migration. Steps A to E done; the `?key=` door was removed 2026-12-09. Left: step G handover note, and from 2026-12-16 retiring the old API key secret and the service-account mount. Ask the owner for a yes before every deploy, rotation or deletion.
+2. `docs/plans/2026-11-16-gmail-rules-enforcement.md`: the owner's email rules enforced in code (items 0 to 5, new-thread draft tool, outreach exclusion gate). Not built: attachments on reply drafts, and calendar guest protection (needs a new OAuth consent).
 
-Account-specific IDs (routines, connectors, revisions, folder) are in Claude Code project memory, not in this public repo.
+Open work lives in the local, untracked `BACKLOG.md`. Account-specific IDs (routines, connectors, revisions, folder) are in Claude Code project memory, not in this public repo.
 
 ## Commands
 
