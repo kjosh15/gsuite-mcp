@@ -46,8 +46,9 @@ uv run python -m gsuite_mcp.auth_setup
 - `src/gsuite_mcp/oauth_server.py` — single-user OAuth 2.1 authorization server for the Claude connector (Google sign-in decides identity; only `josh@josh.is`; all codes/tokens are signed JWTs, no storage). Serves `/mcp-oauth`, `/.well-known/oauth-protected-resource/mcp-oauth`, `/.well-known/oauth-authorization-server/oauth`, `/oauth/{authorize,google/callback,token}`
 - `src/gsuite_mcp/transcripts_ops.py`: find_transcript over the `TRANSCRIPTS_FOLDER_ID` folder tree (filename dates, metadata only)
 - `src/gsuite_mcp/outreach_exclusion.py`: parses Exclusion_List_Outreach, checks draft recipients, fail-closed loader with a 2-minute cache, `ExclusionGate` that logs overrides
-- `src/gsuite_mcp/server.py`: FastMCP server exposing 32 tools at `/mcp-oauth` only (refuses to start without the OAuth env vars)
-- `tests/`: pytest suite mirroring the module split (690 tests)
+- `src/gsuite_mcp/ghost_ops.py`: Ghost Admin API client for the newsletter (ai-newsletter.ghost.io). Short-lived HS256 JWT from `GHOST_ADMIN_KEY`; `GhostAdmin.request` allowlists exactly GET posts/, GET members/ with limit=1, and POST posts/?source=html; output copied from count allowlists and scrubbed of the key and addresses
+- `src/gsuite_mcp/server.py`: FastMCP server exposing 35 tools at `/mcp-oauth` only (refuses to start without the OAuth env vars)
+- `tests/`: pytest suite mirroring the module split (727 tests)
 - `docs/DEPLOYMENT.md` — deployment runbook (Cloud Run topology, Secret Manager layout, key rotation, smoke tests, client config)
 
 ## Tools
@@ -84,6 +85,9 @@ uv run python -m gsuite_mcp.auth_setup
 30. `update_reply_draft`: replace a reply draft's body keeping threadId, In-Reply-To, References, subject and recipients (the native `update_draft` strips them). Refuses `DRAFT_NOT_FOUND`, `NOT_A_REPLY_DRAFT`, `EM_DASH_IN_BODY`, excluded final recipients.
 31. `correspondence_status`: per address, newest message from them (checked against its whole thread), newest sent to them, every draft to them. 50 drafts per address per call with `truncated`/`next_cursor`; `scheduled_sends` always `"unknown"`; states that Spam and Trash are excluded.
 32. `find_transcript`: transcripts by filename date or range and/or keyword (name or full text), recursive over `TRANSCRIPTS_FOLDER_ID` across shared drives, drops "Notes by Gemini", metadata only.
+33. `ghost_post_stats`: per published Ghost post, newest first: title, published_at, url, emailed, recipients, delivered, failed, opens, open_rate, clicks (null where Ghost does not provide it), plus `not_provided`. Read-only, no member data.
+34. `ghost_subscriber_counts`: member totals only (all, free, paid, comped, newsletter_subscribers) from pagination totals; rows are discarded.
+35. `ghost_create_draft`: creates a Ghost post with status hard-coded to draft (inputs title, html, tags only) and returns its editor link. Cannot publish, schedule or email; `NOT_A_DRAFT` if Ghost reports any other status.
 
 ## Environment Variables
 
@@ -107,6 +111,10 @@ Gmail rules enforcement:
 - `OUTREACH_EXCLUSION_FILE_ID`: Drive id of Exclusion_List_Outreach. If set but unusable every draft is refused (no name fallback, so a file shared in by someone else can never be used). If unset the server resolves the file by that exact name among files the account owns (exactly one match required), else every draft is refused. Value in Claude Code memory.
 - `OUTREACH_OVERRIDE_LOG_FILE_ID`: plain-text Drive file that gets one tab-separated line per exclusion override (UTC time, address, rule, draft id, reason). Unset makes every override refuse `OVERRIDE_LOG_NOT_CONFIGURED`.
 
+Ghost newsletter tools:
+- `GHOST_ADMIN_KEY`: Ghost Admin API key (`id:secret`), mounted from Secret Manager secret `ghost-admin-key`. Unset makes the three Ghost tools return `GHOST_NOT_CONFIGURED`. Never logged or returned.
+- `GHOST_ADMIN_URL`: optional, defaults to `https://ai-newsletter.ghost.io`.
+
 Optional:
 - `PORT` — HTTP port for the FastMCP server (default 8080)
 - `BLAST_RADIUS_MIN_DELTA` — min chars difference to trigger blast-radius guard (default 200)
@@ -115,6 +123,7 @@ Optional:
 
 ## Key Constraints
 
+- **The server never publishes or emails through Ghost.** The only Ghost write is a draft post; `ghost_ops.GhostAdmin.request` refuses every other method, path and query parameter before any network call (`tests/test_ghost_ops.py`).
 - **The server never sends mail and never sends calendar invitations.** Drafts only; the owner sends. `gmail.compose` technically allows `messages.send`/`drafts.send` and Google has no drafts-only scope, so `tests/test_no_send_guard.py` fails if any module under `src/gsuite_mcp` calls `.send(` or passes `sendUpdates` of `all`/`externalOnly`.
 - **Outreach exclusion on every draft write** (`create_reply_draft`, `create_new_draft`, `update_reply_draft`): every To/Cc/Bcc is checked against Exclusion_List_Outreach. Refused (`OUTREACH_EXCLUDED`, naming address and rule) when in `Exclusion_Pending_Classification`, in a "block all" section without "allowlist mode" (severed; also matched by display name), in an "allowlist mode" block section and not on the Allowlist, or on an allowlist-only domain (anthropic.com and openai.com always, plus any in "Domain rules") and not on the Allowlist. Only the address that starts a list item counts, so addresses in notes are ignored. Block and pending lists compare addresses canonically ("+tag" dropped; for Gmail, dots dropped and googlemail.com read as gmail.com); the Allowlist matches only the exact listed address. The tool descriptions tell the session to report every refusal to the owner and never to override unless the owner approved it in that conversation; scheduled runs must never override. Fail-closed (`EXCLUSION_LIST_UNAVAILABLE`); cache 120s; a failed reload never reuses the old cache. Override only via `exclusion_override_reason` (never for `UNPARSEABLE_RECIPIENT`), logged with tabs and line breaks stripped from every field to `OUTREACH_OVERRIDE_LOG_FILE_ID`; a new draft whose override cannot be logged is deleted. Whether someone at a personal address works at Anthropic or OpenAI is not checked here; that stays in the josh-email skill.
 

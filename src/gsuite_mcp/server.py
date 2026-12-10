@@ -18,6 +18,7 @@ from gsuite_mcp import (
     docx_edits,
     drive_ops,
     gdoc_ops,
+    ghost_ops,
     gmail_ops,
     outreach_exclusion,
     sheets_ops,
@@ -1968,6 +1969,63 @@ async def read_document(
         result["comments_truncated"] = bool(comments.get("has_more"))
 
     return result
+
+
+@mcp.tool()
+async def ghost_post_stats(limit: int = 10, since: Optional[str] = None) -> dict[str, Any]:
+    """Newsletter performance per published Ghost post, newest first.
+
+    Read-only. Per post: title, published_at, url, emailed, recipients
+    (emails sent), delivered, failed, opens, open_rate (opens / delivered),
+    clicks. A field is null when Ghost does not provide it (opens and
+    open_rate are null when open tracking was off; clicks is null when the
+    Admin API does not expose it). `not_provided` names the numbers Ghost
+    does not give. Never returns member data. The Ghost Admin key stays on
+    the server.
+
+    Refusals: GHOST_NOT_CONFIGURED, INVALID_INPUT, INVALID_DATE,
+    GHOST_API_ERROR, GHOST_UNREACHABLE.
+
+    Args:
+        limit: Number of posts, 1 to 100 (default 10).
+        since: Only posts published on or after this date, YYYY-MM-DD.
+    """
+    return await ghost_ops.post_stats(ghost_ops.client_from_env(), limit=limit, since=since)
+
+
+@mcp.tool()
+async def ghost_subscriber_counts() -> dict[str, Any]:
+    """Ghost member totals only: all, free, paid, comped, newsletter_subscribers.
+
+    Read-only aggregates. Never returns member emails, names or rows.
+
+    Refusals: GHOST_NOT_CONFIGURED, GHOST_API_ERROR, GHOST_UNREACHABLE.
+    """
+    return await ghost_ops.subscriber_counts(ghost_ops.client_from_env())
+
+
+@mcp.tool()
+async def ghost_create_draft(
+    title: str, html: str, tags: Optional[list[str]] = None,
+) -> dict[str, Any]:
+    """Create a Ghost post as a DRAFT and return its editor link.
+
+    The status is always draft: this tool cannot publish, schedule or send
+    a newsletter email, and there is no tool that can. The owner reviews and
+    publishes in Ghost admin. Returns id, title, status and edit_url.
+    NOT_A_DRAFT means Ghost reported another status: tell the owner at once.
+
+    Refusals: GHOST_NOT_CONFIGURED, INVALID_INPUT, INVALID_TAGS, NOT_A_DRAFT,
+    GHOST_API_ERROR, GHOST_UNREACHABLE.
+
+    Args:
+        title: Post title.
+        html: Post body as HTML.
+        tags: Optional tag names.
+    """
+    return await ghost_ops.create_draft(
+        ghost_ops.client_from_env(), title=title, html=html, tags=tags,
+    )
 
 
 def build_app(oauth: "oauth_server.OAuthConfig"):

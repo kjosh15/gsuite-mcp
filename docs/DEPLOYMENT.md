@@ -165,8 +165,18 @@ All are in project `gdrive-mcp-492818` with automatic replication. The runtime S
 | `gdrive-oauth-client-id`     | `GOOGLE_OAUTH_CLIENT_ID`      | OAuth Desktop client ID                                |
 | `gdrive-oauth-client-secret` | `GOOGLE_OAUTH_CLIENT_SECRET`  | OAuth Desktop client secret                            |
 | `gdrive-oauth-refresh-token` | `GOOGLE_OAUTH_REFRESH_TOKEN`  | Long-lived refresh token for josh@josh.is              |
+| `ghost-admin-key`            | `GHOST_ADMIN_KEY`             | Ghost Admin API key (`id:secret`) for the three Ghost tools |
 
 The three OAuth-connector secrets are listed in the section above.
+
+`ghost-admin-key` is mounted as `GHOST_ADMIN_KEY=ghost-admin-key:latest`. Cloud Run reads an env-var secret when an instance starts, so after adding a new version (key cycle), force a new revision so no instance keeps the old value:
+
+```bash
+gcloud run services update gdrive-mcp --region=us-central1 --project=gdrive-mcp-492818 \
+  --update-secrets=GHOST_ADMIN_KEY=ghost-admin-key:latest
+```
+
+Then disable the old version: `gcloud secrets versions disable <N> --secret=ghost-admin-key --project=gdrive-mcp-492818`. To cycle the key itself: Ghost admin, Settings, Integrations, the custom integration, Regenerate next to the Admin API key; that kills the old key at once.
 
 `gdrive-mcp-api-key` held the legacy API key. The code no longer reads it; it is retired in step E of `docs/plans/2026-11-16-oauth-migration-phase2.md` (removed from the service, then disabled and destroyed).
 

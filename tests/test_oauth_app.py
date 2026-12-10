@@ -14,7 +14,7 @@ from starlette.testclient import TestClient
 
 from tests.test_oauth_server import BASE, _cfg
 
-EXPECTED_TOOL_COUNT = 32
+EXPECTED_TOOL_COUNT = 35
 
 API_KEY = "legacy-key-123"
 MCP_HEADERS = {
@@ -213,3 +213,18 @@ def test_main_refuses_to_start_without_oauth_config(monkeypatch):
     with patch("uvicorn.run") as run, pytest.raises(SystemExit):
         server.main()
     run.assert_not_called()
+
+
+def test_ghost_tools_listed_and_draft_tool_has_no_publish_inputs(app_client):
+    client, cfg = app_client
+    r = client.post(
+        "/mcp-oauth",
+        json=TOOLS_LIST,
+        headers={**MCP_HEADERS, "authorization": f"Bearer {_access_token(cfg)}"},
+    )
+    tools = {t["name"]: t for t in _rpc_result(r)["tools"]}
+    assert {"ghost_post_stats", "ghost_subscriber_counts", "ghost_create_draft"} <= set(tools)
+    assert not any(n.startswith("ghost_") and n not in {
+        "ghost_post_stats", "ghost_subscriber_counts", "ghost_create_draft"} for n in tools)
+    props = set(tools["ghost_create_draft"]["inputSchema"]["properties"])
+    assert props == {"title", "html", "tags"}
