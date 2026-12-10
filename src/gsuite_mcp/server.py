@@ -11,8 +11,6 @@ from typing import Any, Optional
 
 from fastmcp import FastMCP
 from googleapiclient.errors import HttpError
-from starlette.requests import Request
-from starlette.responses import JSONResponse, Response
 
 from gsuite_mcp import (
     auth,
@@ -21,12 +19,15 @@ from gsuite_mcp import (
     drive_ops,
     gdoc_ops,
     gmail_ops,
+    outreach_exclusion,
     sheets_ops,
     text_ops,
+    transcripts_ops,
     upload_session,
 )
 from gsuite_mcp.retry import TRANSIENT_CODES
-from gsuite_mcp.api_key_middleware import APIKeyMiddleware
+from gsuite_mcp.auth_middleware import OAuthMiddleware
+from gsuite_mcp import oauth_server
 
 mcp = FastMCP("gsuite-mcp")
 
@@ -1512,45 +1513,273 @@ async def update_file_metadata(
         }
 
 
+_EXCLUSION_DOC = """
+    OUTREACH EXCLUSION (enforced by the server on every draft write):
+    the owner's Exclusion_List_Outreach file is read (cached at most 2
+    minutes) and the draft is refused with OUTREACH_EXCLUDED, naming each
+    address and the rule, if any recipient is on a block list, is in
+    Exclusion_Pending_Classification, matches a severed relationship by
+    display name, or is at anthropic.com or openai.com (or another
+    allowlist-only domain in the file) without being on its Allowlist. If
+    the list cannot be read or parsed the draft is refused with
+    EXCLUSION_LIST_UNAVAILABLE (fail closed). The server does NOT judge
+    whether someone at a personal address works at Anthropic or OpenAI; that
+    check stays with you. On a refusal, tell the owner the address and rule
+    verbatim. Only the owner can approve an exception: pass
+    exclusion_override_reason with their reason only after they approved it
+    in this conversation. Never override on your own judgment, and a
+    scheduled or unattended run must never override; report the refusal. Every override is logged
+    (date, address, rule, draft id, reason) and the response carries
+    ``exclusion_override``; if it cannot be logged, nothing is kept
+    (OVERRIDE_LOG_NOT_CONFIGURED or OVERRIDE_LOG_FAILED).
+    exclusion_override_reason: Only when the owner has approved drafting to
+    an excluded address. State their reason.
+"""
+
+
+def _with_exclusion_doc(fn):
+    """Fill the shared OUTREACH EXCLUSION text into a draft tool's docstring."""
+    fn.__doc__ = fn.__doc__.replace("{_EXCLUSION_DOC}", _EXCLUSION_DOC)
+    return fn
+
+
 @mcp.tool()
+@_with_exclusion_doc
 async def create_reply_draft(
     thread_id: str,
-    in_reply_to_message_id: str,
     to: str,
     body: str,
+    in_reply_to_message_id: Optional[str] = None,
+    override_anchor: bool = False,
     cc: Optional[str] = None,
     bcc: Optional[str] = None,
     subject: Optional[str] = None,
     content_type: str = "html",
+    exclusion_override_reason: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Create a Gmail draft replying to a message in a thread.
+    """Create a Gmail reply draft in a thread. Draft only: the owner sends.
 
-    Fetches the original message headers to set In-Reply-To and References,
-    then creates a draft attached to the given thread. Draft-only — does not
-    send. The human reviews and sends from Gmail.
+    Use this instead of the native Gmail connector's reply/create_draft tools.
+    Guarantees the native tools do not give:
+    - The draft replies to the newest message in the thread that is FROM OR
+      TO the recipient, not merely the newest message (side branches that
+      leave the recipient out are skipped). The response's ``anchored_to``
+      ({message_id, from, date, snippet}) says which message; show it to the
+      owner.
+    - In-Reply-To and a full References chain are set, so Gmail threads it.
+    - The body is always text/html; plain text is converted (paragraphs,
+      unwrapped lines, bullet lists) so Gmail never shows hard wraps.
+    - A body or subject containing an em-dash (U+2014, or &mdash;) is refused
+      with EM_DASH_IN_BODY, listing line, column and excerpt. Never rewritten.
+    - Every To, Cc and Bcc address is checked against the owner's outreach
+      exclusion list (see OUTREACH EXCLUSION below).
+
+    Refusals: NO_MESSAGE_WITH_RECIPIENT (lists the thread's participants);
+    ANCHOR_MISMATCH when ``in_reply_to_message_id`` is given and is not the
+    resolved anchor (names the correct message; pass override_anchor=True to
+    reply to the given message anyway); MESSAGE_NOT_IN_THREAD.
+{_EXCLUSION_DOC}
 
     Args:
         thread_id: Gmail thread ID.
-        in_reply_to_message_id: Gmail message ID being replied to.
-        to: Recipient email address.
-        body: Draft body, HTML or plain text. Plain text is converted to HTML
-            (paragraphs, unwrapped lines, bullet lists) so Gmail never shows
-            hard wraps.
+        to: Recipient address(es), comma separated.
+        body: Draft body, HTML or plain text.
+        in_reply_to_message_id: Optional. Omit it to let the server choose.
+        override_anchor: Reply to in_reply_to_message_id even if it is not
+            the newest message from or to the recipient.
         cc: Optional CC recipients.
         bcc: Optional BCC recipients.
         subject: Override auto-generated 'Re: <original subject>'.
-        content_type: 'html' (default) or 'plain'. The draft is always text/html.
+        content_type: Advisory only. The draft is always text/html.
     """
     return await gmail_ops.create_reply_draft(
         gmail_service=auth.get_gmail_service(),
         thread_id=thread_id,
-        in_reply_to_message_id=in_reply_to_message_id,
         to=to,
         body=body,
+        in_reply_to_message_id=in_reply_to_message_id,
+        override_anchor=override_anchor,
         cc=cc,
         bcc=bcc,
         subject=subject,
         content_type=content_type,
+        gate=outreach_exclusion.ExclusionGate(
+            auth.get_drive_service(), exclusion_override_reason),
+    )
+
+
+@mcp.tool()
+@_with_exclusion_doc
+async def create_new_draft(
+    to: str,
+    subject: str,
+    body: str,
+    cc: Optional[str] = None,
+    bcc: Optional[str] = None,
+    content_type: str = "html",
+    exclusion_override_reason: Optional[str] = None,
+) -> dict[str, Any]:
+    """Create a Gmail draft that starts a NEW thread. Draft only: the owner sends.
+
+    Use this instead of the native Gmail connector's create_draft for any
+    email that is not a reply (for replies use create_reply_draft).
+    Guarantees the native tool does not give:
+    - The body is always text/html; plain text is converted (paragraphs,
+      unwrapped lines, bullet lists) so Gmail never shows hard wraps.
+    - A body or subject containing an em-dash (U+2014, or &mdash;) is refused
+      with EM_DASH_IN_BODY, listing line, column and excerpt. Never rewritten.
+    - Every To, Cc and Bcc address is checked against the owner's outreach
+      exclusion list (see OUTREACH EXCLUSION below).
+{_EXCLUSION_DOC}
+    Args:
+        to: Recipient address(es), comma separated.
+        subject: Subject line.
+        body: Draft body, HTML or plain text.
+        cc: Optional CC recipients.
+        bcc: Optional BCC recipients.
+        content_type: Advisory only. The draft is always text/html.
+    """
+    return await gmail_ops.create_new_draft(
+        gmail_service=auth.get_gmail_service(),
+        to=to,
+        subject=subject,
+        body=body,
+        cc=cc,
+        bcc=bcc,
+        content_type=content_type,
+        gate=outreach_exclusion.ExclusionGate(
+            auth.get_drive_service(), exclusion_override_reason),
+    )
+
+
+@mcp.tool()
+@_with_exclusion_doc
+async def update_reply_draft(
+    draft_id: str,
+    body: str,
+    to: Optional[str] = None,
+    cc: Optional[str] = None,
+    bcc: Optional[str] = None,
+    subject: Optional[str] = None,
+    content_type: str = "html",
+    exclusion_override_reason: Optional[str] = None,
+) -> dict[str, Any]:
+    """Replace the body of an existing Gmail reply draft. Draft only: the owner sends.
+
+    Use this instead of the native Gmail connector's update_draft for any
+    reply draft. The native tool drops In-Reply-To and References and turns
+    the draft into a standalone message; this one keeps the draft's thread,
+    In-Reply-To, References, subject and recipients unless you override them.
+    The body is always text/html (plain text is converted, no hard wraps).
+    The draft's final To, Cc and Bcc are checked against the owner's
+    outreach exclusion list (see OUTREACH EXCLUSION below).
+
+    Refusals: EM_DASH_IN_BODY (body or subject contains U+2014; never
+    rewritten); DRAFT_NOT_FOUND; NOT_A_REPLY_DRAFT (the draft has no
+    In-Reply-To; use create_new_draft for new threads).
+{_EXCLUSION_DOC}
+    Args:
+        draft_id: Gmail draft ID.
+        body: The new full body, HTML or plain text.
+        to: Optional new recipients. Omit to keep the draft's.
+        cc: Optional new CC. Omit to keep; empty string removes it.
+        bcc: Optional new BCC. Omit to keep; empty string removes it.
+        subject: Optional new subject. Omit to keep.
+        content_type: Advisory only. The draft is always text/html.
+    """
+    return await gmail_ops.update_reply_draft(
+        gmail_service=auth.get_gmail_service(),
+        draft_id=draft_id,
+        body=body,
+        to=to,
+        cc=cc,
+        bcc=bcc,
+        subject=subject,
+        content_type=content_type,
+        gate=outreach_exclusion.ExclusionGate(
+            auth.get_drive_service(), exclusion_override_reason),
+    )
+
+
+@mcp.tool()
+async def correspondence_status(
+    addresses: list[str],
+    cursor: Optional[str] = None,
+) -> dict[str, Any]:
+    """Where things stand with one or more people by email address. Read only.
+
+    Use this, not native Gmail search, before saying anyone "never replied",
+    "hasn't heard back" or "has no draft". Native search shows only the first
+    few messages of a thread, so it misses later replies and drafts. For each
+    address this returns:
+    - newest_from_them: the newest message from them, checked against its
+      whole thread so a later reply in the same thread is not missed;
+    - newest_from_me: the newest message the owner sent them (To, Cc or Bcc);
+    - drafts: every draft addressed to them (To, Cc or Bcc).
+    Each entry has date, subject, thread id and message or draft id. ``None``
+    or ``[]`` with ``complete: true`` is a positive "none found".
+
+    Never silently cut: drafts come 50 per address per call; more sets
+    ``truncated: true``, ``complete: false`` and a ``next_cursor``. Pass the
+    same addresses with that cursor to continue. ``scheduled_sends`` is always
+    "unknown" (the Gmail API does not expose them). Spam and Trash are not
+    searched; the response says so in ``excluded``.
+
+    Args:
+        addresses: Plain email addresses, e.g. ["alice@example.com"].
+        cursor: Opaque token from a prior truncated call.
+    """
+    return await gmail_ops.correspondence_status(
+        gmail_service=auth.get_gmail_service(),
+        addresses=addresses,
+        cursor=cursor,
+    )
+
+
+@mcp.tool()
+async def find_transcript(
+    date: Optional[str] = None,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+    keyword: Optional[str] = None,
+    max_results: int = 20,
+    cursor: Optional[str] = None,
+) -> dict[str, Any]:
+    """Find meeting transcripts by meeting date and/or keyword. Metadata only.
+
+    Use this instead of a Drive search when looking for a meeting transcript.
+    Guarantees a plain Drive search does not give:
+    - Searches the whole transcripts folder tree, including subfolders and
+      the shared drive it lives in.
+    - Dates come from the filename prefix (YYYY-MM-DD_HHMM_...), the meeting
+      date, not modifiedTime, which changes when a file is edited later.
+    - Matches the keyword in file content as well as the name, because
+      transcripts are often titled by topic rather than by person.
+    - Includes Markdown, plain text and native Google Docs transcripts, and
+      excludes "Notes by Gemini" files.
+    Returns name, file_id, date, time, mime_type and link, newest first,
+    with truncated/next_cursor. Read content with download_file,
+    read_document or text_read_range.
+
+    Refusals: TRANSCRIPTS_NOT_CONFIGURED, MISSING_CRITERIA, INVALID_DATE,
+    INVALID_CURSOR.
+
+    Args:
+        date: One meeting date, YYYY-MM-DD.
+        date_from: Inclusive range start, YYYY-MM-DD.
+        date_to: Inclusive range end, YYYY-MM-DD.
+        keyword: Word or phrase to find in the transcript name or content.
+        max_results: Page size (default 20).
+        cursor: Opaque token from a prior truncated call.
+    """
+    return await transcripts_ops.find_transcript(
+        auth.get_drive_service(),
+        date=date,
+        date_from=date_from,
+        date_to=date_to,
+        keyword=keyword,
+        max_results=max_results,
+        cursor=cursor,
     )
 
 
@@ -1741,16 +1970,30 @@ async def read_document(
     return result
 
 
-@mcp.custom_route("/warmup", methods=["GET"])
-async def warmup(request: Request) -> Response:
-    """Pre-warm the cached OAuth credentials (see auth._cached_credentials).
+def build_app(oauth: "oauth_server.OAuthConfig"):
+    """Build the HTTP app: the MCP endpoint is served only at /mcp-oauth.
 
-    Does nothing else — no Drive/Docs/Gmail API call — so a scheduled ping
-    here stays cheap while still paying the one-time token-refresh cost
-    ahead of the first real tool call on a fresh process.
+    FastMCP mounts its endpoint at /mcp; that route is copied to /mcp-oauth
+    and OAuthMiddleware 404s /mcp itself, so the old door cannot be reached.
     """
-    auth.get_credentials()
-    return JSONResponse({"status": "warm"})
+    from starlette.routing import Route
+
+    if oauth is None:
+        raise ValueError("OAuth config is required; there is no other way in.")
+    app = mcp.http_app(stateless_http=True)
+    mcp_route = next(
+        r for r in app.router.routes if getattr(r, "path", None) == "/mcp"
+    )
+    app.router.routes.append(
+        Route(
+            oauth_server.MCP_PATH,
+            endpoint=mcp_route.endpoint,
+            methods=list(mcp_route.methods or ["POST", "DELETE"]),
+        )
+    )
+    app.router.routes.extend(oauth_server.build_oauth_routes(oauth))
+    app.add_middleware(OAuthMiddleware, oauth=oauth)
+    return app
 
 
 def main() -> None:
@@ -1760,22 +2003,22 @@ def main() -> None:
         stream=sys.stderr,
         force=True,
     )
-    api_key = os.environ.get("GSUITE_MCP_API_KEY") or os.environ.get(
-        "GDRIVE_MCP_API_KEY"
-    )
-    if not api_key:
+    try:
+        oauth = oauth_server.OAuthConfig.from_env()
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(1)
+    if oauth is None:
         print(
-            "ERROR: GSUITE_MCP_API_KEY (or GDRIVE_MCP_API_KEY) environment "
-            "variable is required. Refusing to start an unauthenticated "
-            "MCP server.",
+            "ERROR: OAuth is not configured (see OAuthConfig.ENV_VARS). "
+            "Refusing to start an unauthenticated MCP server.",
             file=sys.stderr,
         )
         sys.exit(1)
 
     import uvicorn
 
-    app = mcp.http_app(stateless_http=True)
-    app.add_middleware(APIKeyMiddleware, api_key=api_key)
+    app = build_app(oauth=oauth)
     port = int(os.environ.get("PORT", "8080"))
     uvicorn.run(app, host="0.0.0.0", port=port)
 

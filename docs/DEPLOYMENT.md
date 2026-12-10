@@ -37,6 +37,12 @@ written and rely on Secret Manager for the real values.
 
 ## Availability (keep-warm)
 
+> **Status 2026-12-08: historical.** The keepwarm job was paused on 2026-09-29
+> (every ping 401d), the `gdrive-mcp-warmup` job was deleted on 2026-11-14, and the
+> `/warmup` route was removed with the API-key door. min-instances is 0. Since the
+> key door is gone, an unauthenticated ping to `/` now gets 404. The text below is
+> kept as the record of what was set up and why.
+
 The service runs at `min-instances=0` (scale-to-zero) — an idle instance is shut
 down after ~15 min, and the next connect eats a cold boot (~4–13s to Uvicorn, plus
 MCP/OAuth init). MCP clients frequently **time out attaching** against a cold start,
@@ -107,37 +113,64 @@ gcloud scheduler jobs create http gdrive-mcp-warmup \
 
 Two layers, both required on every request:
 
-1. **Caller → server:** shared-secret API key, accepted via either `Authorization: Bearer <api-key>` header or `?key=<api-key>` query parameter. Enforced by `APIKeyMiddleware` (`src/gsuite_mcp/api_key_middleware.py`). Constant-time comparison via `hmac.compare_digest`. The header is checked first; the query param is a fallback for clients (like Claude.ai) that can't set custom headers. Missing/wrong key → `401 {"error": "unauthorized"}`.
-2. **Server → Google APIs:** OAuth user credentials (client id + client secret + long-lived refresh token). On every Drive call the server exchanges the refresh token for a short-lived access token via the standard OAuth refresh flow.
+1. **Caller to server:** an OAuth access token on `/mcp-oauth`, issued by this server's own OAuth server (next section) to `josh@josh.is` only. Enforced by `OAuthMiddleware` (`src/gsuite_mcp/auth_middleware.py`). No token: `401` with `WWW-Authenticate: Bearer resource_metadata="<base>/.well-known/oauth-protected-resource/mcp-oauth"`. Bad token: `401` with `error="invalid_token"`. The public sign-in endpoints pass without a credential. **Every other path returns 404**, including the old `/mcp` door and the bare discovery paths.
+2. **Server to Google APIs:** OAuth user credentials (client id + client secret + long-lived refresh token). The server exchanges the refresh token for a short-lived access token via the standard refresh flow.
 
-The server **refuses to start** if neither `GSUITE_MCP_API_KEY` nor `GDRIVE_MCP_API_KEY` is set (see `server.py:main`). There is no mode that runs unauthenticated.
+The legacy API-key door (`/mcp` with `?key=` or a bearer API key) was removed in phase 2 of the OAuth migration (2026-12), because Cloud Run request logs recorded the key in plain text. The server **refuses to start** without the six `OAUTH_*` variables (see `server.py:main`). There is no mode that runs unauthenticated.
 
-### OAuth discovery probes must 404, not 401
-
-This server authenticates callers with the API key above — it is **not** an OAuth authorization server. But MCP clients (claude.ai in particular) probe the OAuth discovery paths on connect: `/.well-known/oauth-protected-resource` (and a `/mcp`-suffixed variant), `/.well-known/oauth-authorization-server`, and `/.well-known/openid-configuration`. `APIKeyMiddleware` returns **`404`** for these paths **before** the key check.
-
-Why it matters: a `401` on those paths makes claude.ai conclude the server *is* OAuth-protected and attempt RFC 7591 Dynamic Client Registration against a sign-in service that doesn't exist. That fails with *"Couldn't register with gsuite-mcp's sign-in service"* and **drops the connector** — recurring every time claude.ai re-probes. A `404` cleanly signals "no OAuth here," so the client falls back to the `?key=` URL. Verify after any middleware change:
+Verify after any middleware change (also done by `scripts/deploy.sh`):
 
 ```bash
 BASE="https://gdrive-mcp-1055579418514.us-central1.run.app"
-curl -s -o /dev/null -w "%{http_code}\n" "$BASE/.well-known/oauth-protected-resource"   # expect 404
-curl -s -o /dev/null -w "%{http_code}\n" "$BASE/mcp"                                      # expect 401 (key still enforced)
+curl -s -o /dev/null -w "%{http_code}\n" -X POST "$BASE/mcp-oauth"                                  # expect 401
+curl -s -o /dev/null -w "%{http_code}\n" -X POST "$BASE/mcp"                                        # expect 404
+curl -s -o /dev/null -w "%{http_code}\n" "$BASE/.well-known/oauth-protected-resource/mcp-oauth"   # expect 200
+curl -s -o /dev/null -w "%{http_code}\n" "$BASE/.well-known/oauth-authorization-server/oauth"     # expect 200
 ```
 
-If claude.ai ever drops the connector *again* with the same "sign-in service" popup after this, the likely cause is claude.ai making OAuth **mandatory** for custom connectors — a larger change (server would need to actually speak OAuth, or migrate to the official connector flow), not a regression of this fix.
+## OAuth connector (`/mcp-oauth`)
+
+Added 2026-11 to stop the API key travelling in the URL (`?key=` lands in Cloud
+Run request logs). Since 2026-12 it is the only door. The server is its own OAuth 2.1 authorization server for one
+pre-registered confidential client (Claude) and uses Google sign-in only to
+learn who is signing in. Only `josh@josh.is` (verified email) gets a code; every
+token is also checked for that subject on every request. Codes, tokens and the
+Google round-trip state are HS256 JWTs — no storage, any instance verifies any
+token.
+
+| Path | Purpose |
+|---|---|
+| `/mcp-oauth` | MCP endpoint, `Authorization: Bearer <access token>` only |
+| `/.well-known/oauth-protected-resource/mcp-oauth` | RFC 9728 metadata |
+| `/.well-known/oauth-authorization-server/oauth` | RFC 8414 metadata (issuer `…/oauth`) |
+| `/oauth/authorize` | client + exact redirect (`https://claude.ai/api/mcp/auth_callback`) + S256 PKCE, then Google |
+| `/oauth/google/callback` | Google ID token → email check → 60s code |
+| `/oauth/token` | code / refresh grant; client secret required |
+
+Lifetimes: access 1h, refresh 30 days (re-issued on every refresh).
+**Kill switch:** add a new version to `gsuite-mcp-oauth-signing-key` and redeploy —
+every connector is signed out and must reconnect.
+
+Secrets (`roles/secretmanager.secretAccessor` for the runtime SA on each):
+`gsuite-mcp-google-web-client-secret`, `gsuite-mcp-oauth-signing-key`,
+`gsuite-mcp-claude-client-secret`. Plain env: `OAUTH_PUBLIC_BASE_URL`,
+`OAUTH_GOOGLE_CLIENT_ID`, `OAUTH_CLAUDE_CLIENT_ID`.
 
 ## Secret Manager secrets
 
-All four are in project `gdrive-mcp-492818` with automatic replication. The runtime SA has `roles/secretmanager.secretAccessor` on each.
+All are in project `gdrive-mcp-492818` with automatic replication. The runtime SA has `roles/secretmanager.secretAccessor` on each.
 
 | Secret name                  | Mounted as env var            | Purpose                                               |
 | ---------------------------- | ----------------------------- | ----------------------------------------------------- |
 | `gdrive-oauth-client-id`     | `GOOGLE_OAUTH_CLIENT_ID`      | OAuth Desktop client ID                                |
 | `gdrive-oauth-client-secret` | `GOOGLE_OAUTH_CLIENT_SECRET`  | OAuth Desktop client secret                            |
 | `gdrive-oauth-refresh-token` | `GOOGLE_OAUTH_REFRESH_TOKEN`  | Long-lived refresh token for josh@josh.is              |
-| `gdrive-mcp-api-key`         | `GDRIVE_MCP_API_KEY`          | Shared secret for the bearer-token middleware (server also accepts `GSUITE_MCP_API_KEY`) |
 
-The legacy `gdrive-sa` service-account secret is **kept** for rollback only — it is no longer mounted by the current revision.
+The three OAuth-connector secrets are listed in the section above.
+
+`gdrive-mcp-api-key` held the legacy API key. The code no longer reads it; it is retired in step E of `docs/plans/2026-11-16-oauth-migration-phase2.md` (removed from the service, then disabled and destroyed).
+
+The legacy `gdrive-sa` service-account secret is **still mounted** as `GOOGLE_SERVICE_ACCOUNT_JSON` (checked 2026-12-08), although no code reads that variable. It is kept for rollback to the pre-OAuth revisions.
 
 ## Plain environment variables
 
@@ -157,7 +190,11 @@ gcloud run services update gdrive-mcp \
   --update-env-vars='^;^GDOC_REVIEW_DOC_IDS=<id1>,<id2>,<id3>'
 ```
 
-## Initial deployment (already done — for reference)
+## Initial deployment (already done, for reference)
+
+> Historical: this is how the service was first set up, with the API key that has
+> since been removed. A fresh setup today skips steps 3 and the API-key secret, and
+> needs the OAuth-connector secrets and plain env vars listed above.
 
 ```bash
 # 1. Create OAuth Desktop client in Cloud Console
@@ -223,25 +260,9 @@ gcloud run deploy gdrive-mcp \
 
 The `--update-secrets` flags from the initial deploy persist on the service, so you don't need to repeat them.
 
-## Rotating the API key
+## Signing every client out
 
-```bash
-# 1. Generate a new key
-NEW_KEY=$(python3 -c "import secrets; print(secrets.token_urlsafe(32))")
-
-# 2. Add a new version to the secret
-printf '%s' "$NEW_KEY" | gcloud secrets versions add gdrive-mcp-api-key \
-  --project=gdrive-mcp-492818 --data-file=-
-
-# 3. Trigger a redeploy so the new version is picked up
-gcloud run deploy gdrive-mcp --source=. --region=us-central1 \
-  --project=gdrive-mcp-492818 --quiet
-
-# 4. Update Claude Desktop config (and any other clients)
-#    ~/Library/Application Support/Claude/claude_desktop_config.json
-#    → replace the bearer token in the gsuite-mcp entry's --header arg
-#    → Cmd+Q Claude Desktop and reopen
-```
+There is no API key to rotate any more. To invalidate every OAuth token (for example after a suspected leak), add a new version to `gsuite-mcp-oauth-signing-key` and redeploy. Claude then asks to sign in again.
 
 ## Rotating the OAuth refresh token
 
@@ -266,78 +287,21 @@ The local OAuth client JSON lives at `~/.config/gdrive-mcp/oauth-client.json` (m
 
 ## Smoke testing the deployed service
 
-```bash
-URL="https://gdrive-mcp-1055579418514.us-central1.run.app/mcp"
-KEY=$(gcloud secrets versions access latest --secret=gdrive-mcp-api-key --project=gdrive-mcp-492818)
-
-# 1. No header → expect 401
-curl -s -X POST "$URL" \
-  -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" \
-  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"smoke","version":"0.0"}}}' \
-  -w "\nHTTP %{http_code}\n"
-
-# 2. Correct key → expect 200 + initialize response
-curl -s -X POST "$URL" \
-  -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" \
-  -H "Authorization: Bearer $KEY" \
-  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"smoke","version":"0.0"}}}' \
-  -w "\nHTTP %{http_code}\n"
-
-# 3. tools/list → expect 28 tools
-curl -s -X POST "$URL" \
-  -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" \
-  -H "Authorization: Bearer $KEY" \
-  -d '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
-  | sed -n 's/^data: //p' \
-  | python3 -c "import sys, json; r=json.loads(sys.stdin.read()); print(len(r['result']['tools']), 'tools')"
-```
-
-Expected output of (3): `28 tools`.
+`scripts/deploy.sh` runs the smoke test after every deploy. It needs no credential: it checks that `/mcp-oauth` without a token returns 401 with the metadata pointer, that the old `/mcp` door returns 404, and that both metadata documents return 200. The tool count is checked by `tests/test_oauth_app.py`. The final check is a real chat that uses the connector.
 
 ## Connecting an MCP client
 
-Any MCP client that supports streamable HTTP with custom headers will work. The reference client setup uses `mcp-remote` (a stdio↔HTTP bridge that ships via npx), which is what Claude Desktop uses.
-
-### Claude Desktop
-
-Edit `~/Library/Application Support/Claude/claude_desktop_config.json` and add (or update) the `gsuite-mcp` entry:
-
-```json
-{
-  "mcpServers": {
-    "gsuite-mcp": {
-      "command": "npx",
-      "args": [
-        "-y",
-        "mcp-remote",
-        "https://gdrive-mcp-1055579418514.us-central1.run.app/mcp",
-        "--header",
-        "Authorization:Bearer <api-key>"
-      ]
-    }
-  }
-}
-```
-
-Note the `Header-Name:Header-Value` format with **no space** around the colon — that is `mcp-remote`'s required syntax. The literal value passed to the server is `Bearer <api-key>` (the space between `Bearer` and the token is part of the value).
-
-After editing, fully quit Claude Desktop (Cmd+Q) and reopen it. The config is only read at startup.
+The only supported client is the claude.ai connector, because the OAuth server accepts exactly one pre-registered client and one redirect URI (`https://claude.ai/api/mcp/auth_callback`).
 
 ### Claude.ai
 
-Add a remote MCP integration in **Settings → Integrations → Add More** with this URL:
+In **Customize > Connectors**, add a custom connector with the URL below and the OAuth client id and secret from the `OAUTH_CLAUDE_CLIENT_ID` env var and the `gsuite-mcp-claude-client-secret` secret:
 
 ```
-https://gdrive-mcp-1055579418514.us-central1.run.app/mcp?key=<api-key>
+https://gdrive-mcp-1055579418514.us-central1.run.app/mcp-oauth
 ```
 
-Claude.ai doesn't support custom auth headers on MCP servers, so the API key is passed as a query parameter instead.
-
-### Other MCP clients
-
-Point them at `https://gdrive-mcp-1055579418514.us-central1.run.app/mcp` and inject `Authorization: Bearer <api-key>` on every request. If the client doesn't natively support headers, either:
-- Append `?key=<api-key>` to the URL, or
-- Wrap with `npx mcp-remote ... --header Authorization:Bearer <api-key>`
+Claude Code sessions get the tools through this connector (`mcp__claude_ai_<connector name>__*`). A direct entry in `~/.claude.json` or Claude Desktop's config cannot sign in, since its redirect URI is not allowed.
 
 ## Logs
 
@@ -369,14 +333,8 @@ The pre-OAuth-expansion revision (`gdrive-mcp-00004-2sw`) and the pre-API-key re
 
 ```bash
 uv sync --all-extras
-uv run pytest -q              # 285 tests
+uv run pytest -q
 uv run ruff check .
-
-# Run the server locally (requires all 4 env vars + denylist)
-GDRIVE_MCP_API_KEY=$(gcloud secrets versions access latest --secret=gdrive-mcp-api-key --project=gdrive-mcp-492818) \
-GOOGLE_OAUTH_CLIENT_ID=$(gcloud secrets versions access latest --secret=gdrive-oauth-client-id --project=gdrive-mcp-492818) \
-GOOGLE_OAUTH_CLIENT_SECRET=$(gcloud secrets versions access latest --secret=gdrive-oauth-client-secret --project=gdrive-mcp-492818) \
-GOOGLE_OAUTH_REFRESH_TOKEN=$(gcloud secrets versions access latest --secret=gdrive-oauth-refresh-token --project=gdrive-mcp-492818) \
-GDOC_REVIEW_DOC_IDS='1UbTGtPbaY2OZhu0d3JuXeO_FXMqIb2gUjSgC2u5lV8o,1LZSvG9hkAbwdmYZzOKDEhwvHzTgdYZJDjjkK-HZ1Ytc,1XnaAWOjjy_QIL1TS9k5BZu3V15SLIvQqCCrRw3qOKLE' \
-  uv run python -m gsuite_mcp
 ```
+
+The tests build the full app with a fake OAuth config, so they cover the auth layer end to end. Running the server locally needs the three `GOOGLE_OAUTH_*` secrets, `GDOC_REVIEW_DOC_IDS`, and all six `OAUTH_*` variables; with no allowed redirect other than claude.ai, a local server is useful only for manual checks of the public endpoints.

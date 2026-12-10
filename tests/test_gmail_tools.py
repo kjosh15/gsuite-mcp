@@ -89,3 +89,48 @@ async def test_create_reply_draft_api_error_propagates(mock_gmail):
                 to="a@example.com",
                 body="test",
             )
+
+
+@pytest.mark.asyncio
+async def test_create_reply_draft_message_id_optional_and_override_passes_through(
+    mock_gmail, mock_create_reply_draft
+):
+    from gsuite_mcp.server import create_reply_draft
+
+    await create_reply_draft(thread_id="t1", to="a@example.com", body="Hi")
+    assert mock_create_reply_draft.call_args.kwargs["in_reply_to_message_id"] is None
+    assert mock_create_reply_draft.call_args.kwargs["override_anchor"] is False
+
+    await create_reply_draft(thread_id="t1", to="a@example.com", body="Hi",
+                             in_reply_to_message_id="m9", override_anchor=True)
+    assert mock_create_reply_draft.call_args.kwargs["override_anchor"] is True
+
+
+@pytest.mark.asyncio
+async def test_update_reply_draft_tool_delegates(mock_gmail):
+    with patch("gsuite_mcp.gmail_ops.update_reply_draft", new_callable=AsyncMock) as m:
+        m.return_value = {"draft_id": "d1"}
+        from gsuite_mcp.server import update_reply_draft
+
+        result = await update_reply_draft(draft_id="d1", body="Hi", cc="")
+
+    assert result == {"draft_id": "d1"}
+    kwargs = m.call_args.kwargs
+    assert kwargs["draft_id"] == "d1"
+    assert kwargs["body"] == "Hi"
+    assert kwargs["cc"] == ""
+    assert kwargs["to"] is None
+
+
+@pytest.mark.asyncio
+async def test_correspondence_status_tool_delegates(mock_gmail):
+    with patch("gsuite_mcp.gmail_ops.correspondence_status",
+               new_callable=AsyncMock) as m:
+        m.return_value = {"complete": True}
+        from gsuite_mcp.server import correspondence_status
+
+        result = await correspondence_status(addresses=["a@x.com"], cursor="c")
+
+    assert result == {"complete": True}
+    assert m.call_args.kwargs["addresses"] == ["a@x.com"]
+    assert m.call_args.kwargs["cursor"] == "c"
