@@ -48,7 +48,7 @@ uv run python -m gsuite_mcp.auth_setup
 - `src/gsuite_mcp/outreach_exclusion.py`: parses Exclusion_List_Outreach, checks draft recipients, fail-closed loader with a 2-minute cache, `ExclusionGate` that logs overrides
 - `src/gsuite_mcp/ghost_ops.py`: Ghost Admin API client for the newsletter (ai-newsletter.ghost.io). Short-lived HS256 JWT from `GHOST_ADMIN_KEY`; `GhostAdmin.request` allowlists exactly GET posts/, GET members/ with limit=1, and POST posts/?source=html; output copied from count allowlists and scrubbed of the key and addresses
 - `src/gsuite_mcp/server.py`: FastMCP server exposing 35 tools at `/mcp-oauth` only (refuses to start without the OAuth env vars)
-- `tests/`: pytest suite mirroring the module split (727 tests)
+- `tests/`: pytest suite mirroring the module split (745 tests)
 - `docs/DEPLOYMENT.md` — deployment runbook (Cloud Run topology, Secret Manager layout, key rotation, smoke tests, client config)
 
 ## Tools
@@ -87,7 +87,7 @@ uv run python -m gsuite_mcp.auth_setup
 32. `find_transcript`: transcripts by filename date or range and/or keyword (name or full text), recursive over `TRANSCRIPTS_FOLDER_ID` across shared drives, drops "Notes by Gemini", metadata only.
 33. `ghost_post_stats`: per published Ghost post, newest first: title, published_at, url, emailed, recipients, delivered, failed, opens, open_rate, clicks (null where Ghost does not provide it), plus `not_provided`. Read-only, no member data.
 34. `ghost_subscriber_counts`: member totals only (all, free, paid, comped, newsletter_subscribers) from pagination totals; rows are discarded.
-35. `ghost_create_draft`: creates a Ghost post with status hard-coded to draft (inputs title, html, tags only) and returns its editor link. Cannot publish, schedule or email; `NOT_A_DRAFT` if Ghost reports any other status.
+35. `ghost_create_draft`: creates a Ghost post with status hard-coded to draft (inputs title, html, tags only) and returns its editor link. Cannot publish, schedule or email; `NOT_A_DRAFT` if Ghost reports any other status. HTML is checked against a tag/attribute allowlist (`ghost_ops.html_problems`); scripts, iframes, forms, styles, `on*` attributes, non-http(s)/mailto URLs and comments (Ghost HTML cards) are refused as `UNSAFE_HTML`, because active content would run in Ghost admin preview with the owner's session.
 
 ## Environment Variables
 

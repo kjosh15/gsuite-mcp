@@ -2015,12 +2015,18 @@ async def ghost_create_draft(
     publishes in Ghost admin. Returns id, title, status and edit_url.
     NOT_A_DRAFT means Ghost reported another status: tell the owner at once.
 
-    Refusals: GHOST_NOT_CONFIGURED, INVALID_INPUT, INVALID_TAGS, NOT_A_DRAFT,
-    GHOST_API_ERROR, GHOST_UNREACHABLE.
+    The HTML may use only plain formatting tags (p, h1-h6, a, strong, em,
+    lists, blockquote, img, figure, table, code, ...) with http, https or
+    mailto links. Scripts, iframes, forms, styles, event attributes,
+    javascript: or data: URLs and HTML comments (Ghost HTML cards) are
+    refused as UNSAFE_HTML, because they would run in Ghost admin preview.
+
+    Refusals: GHOST_NOT_CONFIGURED, INVALID_INPUT, INVALID_TAGS, UNSAFE_HTML,
+    NOT_A_DRAFT, GHOST_API_ERROR, GHOST_UNREACHABLE.
 
     Args:
         title: Post title.
-        html: Post body as HTML.
+        html: Post body as HTML (formatting tags only).
         tags: Optional tag names.
     """
     return await ghost_ops.create_draft(

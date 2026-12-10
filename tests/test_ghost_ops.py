@@ -304,3 +304,44 @@ def test_key_never_logged(caplog):
     asyncio.run(ghost_ops.post_stats(_client(handler), limit=1))
     assert SECRET_HEX not in caplog.text
     assert "Ghost " + "ey" not in caplog.text
+
+
+# --- draft HTML: refuse active content (a script in a draft runs in Ghost
+# admin preview with the owner's session, which could publish or send) -----
+
+
+@pytest.mark.parametrize("html", [
+    "<p>x</p><script>fetch('/ghost/api/admin/posts/')</script>",
+    "<SCRIPT src=//evil.example/x.js></SCRIPT>",
+    "<iframe src='https://evil.example'></iframe>",
+    "<object data='x'></object>",
+    "<embed src='x'>",
+    "<form action='x'><input></form>",
+    "<img src=x onerror=alert(1)>",
+    "<p ONCLICK='x()'>hi</p>",
+    "<a href='javascript:alert(1)'>x</a>",
+    "<a href=' JaVaScRiPt:alert(1)'>x</a>",
+    "<a href='data:text/html;base64,PHNjcmlwdD4='>x</a>",
+    "<svg><script>x</script></svg>",
+    "<!--kg-card-begin: html--><div>raw</div><!--kg-card-end: html-->",
+    "<meta http-equiv='refresh' content='0;url=https://evil.example'>",
+    "<base href='https://evil.example/'>",
+    "<link rel=stylesheet href=x>",
+    "<style>body{}</style>",
+])
+async def test_create_draft_refuses_active_html(html):
+    captured = []
+    result = await ghost_ops.create_draft(_client(_draft_handler(captured)), title="T", html=html)
+    assert result["error"] == "UNSAFE_HTML"
+    assert captured == []
+
+
+async def test_create_draft_allows_ordinary_newsletter_html():
+    captured = []
+    html = ("<h2>Nobody's Quitting</h2><p>Text with <a href='https://bls.gov/jolts'>a link</a>,"
+            " <strong>bold</strong>, <em>em</em>.</p><ul><li>one</li></ul>"
+            "<figure><img src='https://images.example/x.png' alt='chart'></figure>"
+            "<blockquote>quote</blockquote><hr>")
+    result = await ghost_ops.create_draft(_client(_draft_handler(captured)), title="T", html=html)
+    assert "error" not in result
+    assert len(captured) == 1

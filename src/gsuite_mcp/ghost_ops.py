@@ -23,6 +23,8 @@ import os
 import re
 import time
 from datetime import date
+from html.parser import HTMLParser
+from urllib.parse import urlsplit
 from typing import Any, Optional
 
 import httpx
@@ -246,6 +248,70 @@ async def subscriber_counts(client: Optional[GhostAdmin]) -> dict[str, Any]:
     return {"counts": counts}
 
 
+# Draft HTML is checked against an allowlist. Active content in a draft
+# (script, event handlers, javascript: links, raw HTML cards) would run in
+# Ghost admin preview with the owner's session, which can publish and send,
+# so it would defeat the draft-only guarantee. Refused, never rewritten.
+_ALLOWED_TAGS = frozenset("""
+    p br h1 h2 h3 h4 h5 h6 a strong b em i u s del ins blockquote ul ol li hr
+    img figure figcaption code pre span div sub sup table thead tbody tfoot tr
+    th td small mark caption
+""".split())
+_ALLOWED_ATTRS = frozenset(
+    "href src alt title class width height colspan rowspan target rel".split())
+_URL_ATTRS = frozenset({"href", "src"})
+_SAFE_SCHEMES = frozenset({"", "http", "https", "mailto"})
+_CTRL_RE = re.compile(r"[\x00-\x20\x7f]+")
+
+
+class _HtmlCheck(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.problems: list[str] = []
+
+    def _tag(self, tag: str, attrs: list[tuple[str, Optional[str]]]) -> None:
+        if tag not in _ALLOWED_TAGS:
+            self.problems.append(f"<{tag}> is not allowed")
+            return
+        for name, value in attrs:
+            if name not in _ALLOWED_ATTRS:
+                self.problems.append(f"attribute {name} on <{tag}> is not allowed")
+            elif name in _URL_ATTRS:
+                scheme = urlsplit(_CTRL_RE.sub("", value or "")).scheme.lower()
+                if scheme not in _SAFE_SCHEMES:
+                    self.problems.append(f"{scheme}: URL in {name} is not allowed")
+
+    def handle_starttag(self, tag, attrs):
+        self._tag(tag, attrs)
+
+    def handle_startendtag(self, tag, attrs):
+        self._tag(tag, attrs)
+
+    def handle_endtag(self, tag):
+        if tag not in _ALLOWED_TAGS:
+            self.problems.append(f"</{tag}> is not allowed")
+
+    def handle_comment(self, data):
+        self.problems.append("HTML comments (including Ghost HTML cards) are not allowed")
+
+    def handle_decl(self, decl):
+        self.problems.append("declarations are not allowed")
+
+    def handle_pi(self, data):
+        self.problems.append("processing instructions are not allowed")
+
+    def unknown_decl(self, data):
+        self.problems.append("CDATA and unknown declarations are not allowed")
+
+
+def html_problems(html: str) -> list[str]:
+    """Reasons this draft HTML is refused; empty means it is allowed."""
+    check = _HtmlCheck()
+    check.feed(html)
+    check.close()
+    return sorted(set(check.problems))
+
+
 async def create_draft(client: Optional[GhostAdmin], title: str, html: str,
                        tags: Optional[list[str]] = None) -> dict[str, Any]:
     if client is None:
@@ -253,6 +319,11 @@ async def create_draft(client: Optional[GhostAdmin], title: str, html: str,
     if not isinstance(title, str) or not title.strip() \
             or not isinstance(html, str) or not html.strip():
         return {"error": "INVALID_INPUT", "message": "title and html are required"}
+    problems = html_problems(html)
+    if problems:
+        return {"error": "UNSAFE_HTML",
+                "message": "Draft HTML may only use plain formatting tags, "
+                           "links and images: " + "; ".join(problems[:5])}
     post: dict[str, Any] = {"title": title, "html": html, "status": "draft"}
     if tags:
         if not isinstance(tags, list) or not all(isinstance(t, str) and t.strip() for t in tags):
