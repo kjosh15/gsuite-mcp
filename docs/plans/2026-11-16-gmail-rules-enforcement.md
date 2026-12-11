@@ -1,6 +1,6 @@
 # Enforce the owner's email rules in gsuite-mcp
 
-Status on 2026-12-07: **items 0 to 5 and the item 6 new-thread draft tool built** on branch `feat/gmail-rules-enforcement`, plus the outreach exclusion gate. Not deployed. (Status on 2026-11-16 was: approved, not started.) Build it on its own branch. Deploy it only after the OAuth migration ([2026-11-16-oauth-migration-phase2.md](2026-11-16-oauth-migration-phase2.md)) is finished. Building can start before that, because building changes nothing live.
+Status on 2026-12-11: **deployed and merged to main** (PR #1, 2026-12-10; live revision `gdrive-mcp-00047-twf`). Not built: attachments on reply drafts, and calendar guest protection (needs a new OAuth consent). (Status on 2026-12-07 was: items 0 to 5 and the item 6 new-thread draft tool built on branch `feat/gmail-rules-enforcement`, plus the outreach exclusion gate, not deployed. Status on 2026-11-16 was: approved, not started.) Build it on its own branch. Deploy it only after the OAuth migration ([2026-11-16-oauth-migration-phase2.md](2026-11-16-oauth-migration-phase2.md)) is finished. Building can start before that, because building changes nothing live.
 
 ## Why
 
